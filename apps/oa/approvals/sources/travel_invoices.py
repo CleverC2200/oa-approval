@@ -79,7 +79,12 @@ def read_invoices(request, expenses, *, marker, origin, timeout_sec):
                 )}
                 if str(invoice.get("appStatus")) == "3":
                     path = str(invoice.get("invoiceUrl") or "")
-                    if not re.fullmatch(r"[0-9]+/[^/\\?#%\s]+\.(?:ofd|pdf|png|jpe?g)", path, re.IGNORECASE) or not invoice.get("invoiceNo") or not invoice.get("id"):
+                    invoice_number = invoice.get("invoiceNo")
+                    if (
+                        not re.fullmatch(r"[0-9]+/[^/\\?#%\s]+\.(?:ofd|pdf|png|jpe?g)", path, re.IGNORECASE)
+                        or not invoice.get("id")
+                        or (invoice_number is not None and not isinstance(invoice_number, str))
+                    ):
                         raise ValueError("travel_order_invoice_file_invalid")
                     file_id, name = path.split("/", 1)
                     projected["resource"] = {
@@ -112,10 +117,12 @@ def project(records, fields):
             item = dict(invoice)
             resource = item.pop("resource", None)
             if resource:
-                identity = (resource["downloadUrl"], item["invoiceNo"])
-                previous = seen.setdefault(resource["id"], identity)
-                if previous != identity:
+                url = resource["downloadUrl"]
+                number = (item["invoiceNo"] or "").strip()
+                previous_url, previous_number = seen.get(resource["id"], (url, ""))
+                if previous_url != url or (previous_number and number and previous_number != number):
                     raise ValueError("travel_order_invoice_file_conflict")
+                seen[resource["id"]] = (url, previous_number or number)
                 item["resource_id"] = "travel_platform:" + resource["id"]
                 resources.append(resource)
             invoices.append(item)

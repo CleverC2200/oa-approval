@@ -46,7 +46,8 @@ def test_automatic_source_adds_order_originals_without_changing_manual_inventory
 
 @pytest.mark.parametrize('fault,code', [
     ('order', 'order_mismatch'), ('passenger', 'passenger_mismatch'),
-    ('file', 'file_invalid'), ('missing_file', 'file_invalid'), ('response', 'response_invalid'),
+    ('file', 'file_invalid'), ('missing_file', 'file_invalid'),
+    ('malformed_number', 'file_invalid'), ('response', 'response_invalid'),
 ])
 def test_untrusted_order_invoice_stops_collection(browser_transport, fault, code):
     payload = order()
@@ -59,6 +60,8 @@ def test_untrusted_order_invoice_stops_collection(browser_transport, fault, code
         result['invoiceList'][0]['invoiceUrl'] = 'https://other.invalid/123/a.ofd?secret=value'
     elif fault == 'missing_file':
         result['invoiceList'][0]['invoiceUrl'] = ''
+    elif fault == 'malformed_number':
+        result['invoiceList'][0]['invoiceNo'] = False
     else:
         payload['status'] = '500'
     browser_transport.outcomes[True] = {'expense_rows': [expense()], 'hotel_payload': payload}
@@ -105,9 +108,13 @@ def test_order_invoice_keeps_oa_detail_links_and_rejects_conflicting_file_identi
     fact = json.loads(next(item['value'] for item in result.facts if item['name'] == '商旅订单发票'))
     assert fact['oa_detail_refs'] == ['detail[4].row[0]']
     second = json.loads(json.dumps(records[0]))
-    second['invoices'][0]['invoiceNo'] = '00000000000000000002'
+    second['invoices'][0]['invoiceNo'] = None
+    resources, facts = travel_invoices.project([second, *records, second], [])
+    assert len(resources) == len(facts) == 3
+    conflicting = json.loads(json.dumps(second))
+    conflicting['invoices'][0]['invoiceNo'] = '00000000000000000002'
     with pytest.raises(ValueError, match='file_conflict'):
-        travel_invoices.project(records + [second], [])
+        travel_invoices.project([*records, second, conflicting], [])
 
 
 @pytest.mark.parametrize('declared_count', ['0', '1', '2'])
@@ -133,10 +140,16 @@ def test_complete_collection_counts_order_invoices_without_counting_form_mirrors
             'fieldShowValue': 'invoice.ofd',
         })
     api.request_context = lambda _: (workflow, [])
-    browser_transport.outcomes[True] = {'expense_rows': [expense()], 'hotel_payload': order()}
+    payload = order()
+    payload['result']['invoiceList'][0]['invoiceNo'] = ''
+    browser_transport.outcomes[True] = {'expense_rows': [expense()], 'hotel_payload': payload}
     original = tmp_path / 'invoice.ofd'
     with ZipFile(original, 'w') as archive:
-        archive.writestr('Doc_0/Pages/Page_0/Content.xml', '<Page><TextCode>电子发票（铁路电子客票）</TextCode><TextCode>示例公司</TextCode><TextCode>SYNTHETIC-TAX</TextCode><TextCode>43.00</TextCode></Page>')
+        archive.writestr('Doc_0/Pages/Page_0/Content.xml',
+            '<Page><TextCode>电子发票（铁路电子客票）</TextCode>'
+            '<TextCode>电子客票号:0000000000000000000000001</TextCode>'
+            '<TextCode>发票号码:00000000000000000001</TextCode>'
+            '<TextCode>示例公司</TextCode><TextCode>SYNTHETIC-TAX</TextCode><TextCode>43.00</TextCode></Page>')
     calls = []
 
     def download(targets, **kwargs):
@@ -155,10 +168,12 @@ def test_complete_collection_counts_order_invoices_without_counting_form_mirrors
     assert resource['resource_id'] == ('trip_file:123' if existing_attachment else 'travel_platform:123')
     prepared, = material['prepared']['structured_contents']
     assert prepared['source_resource_id'] == resource['resource_id']
+    assert '发票号: 00000000000000000001' in prepared['key_text']
     assert '示例公司' in prepared['key_text']
     assert 'SYNTHETIC-TAX' in prepared['key_text']
     fact = json.loads(next(item['value'] for item in material['authority_facts'] if item['name'] == '商旅订单发票'))
     assert fact['oa_detail_refs'] == ['detail[0].row[0]']
+    assert fact['invoices'][0]['invoiceNo'] == ''
     assert fact['invoices'][0]['resource_id'] == resource['resource_id']
 
 
