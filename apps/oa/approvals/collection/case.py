@@ -617,10 +617,9 @@ def _collect_case(
         if resource_id in original_sources:
             raise ValueError('attachment_read_exception_target_changed')
         skipped_attachment = attachment_exception.select(workflow, raw_resources, form_resources, resource_id)
-        attachment_scope = {**attachment_read_exception, 'attachment': skipped_attachment,
-                            'form_snapshot_sha256': attachment_exception.context_digest(
-                                workflow, raw_resources, origins=source_policy.attachments),
-                            **({'source_path': str(input_file.resolve())} if input_file is not None else {})}
+        attachment_scope = attachment_exception.freeze(
+            {**attachment_read_exception, 'attachment': skipped_attachment}, workflow, raw_resources,
+            origins=source_policy.attachments, input_file=input_file)
         logical_resources = [item for item in logical_resources if resources.resource_key(item) != resource_id]
     attachment_deduplication: list[dict[str, str]] = []
     if str(config.get("flow_key") or "") == _PACKAGING_FLOW:
@@ -681,7 +680,20 @@ def _collect_case(
                 ) for descriptor in descriptors},
             )
         downloaded, download_errors = download_result.items, download_result.errors
-        if download_errors or len(downloaded) != len(download_targets):
+        if (attachment_scope is None and config["flow_key"] == "tpm_small_marketing_fee"
+                and len(download_errors) == 1 and len(downloaded) + 1 == len(download_targets)):
+            empty_download = next((diagnostic for diagnostic in download_errors[0].diagnostics
+                                   if diagnostic.get("reason") == "downloaded_zero_bytes"), None)
+            if empty_download and empty_download["file_ref"] not in original_sources:
+                attachment_scope = attachment_exception.select_zero_byte(
+                    workflow, raw_resources, form_resources, request_id=str(request_id), diagnostic=empty_download)
+                if attachment_scope:
+                    skipped_attachment = attachment_scope["attachment"]
+                    attachment_scope = attachment_exception.freeze(
+                        attachment_scope, workflow, raw_resources, origins=source_policy.attachments, input_file=input_file)
+                    download_errors = ()
+                    descriptors = [item for item in descriptors if item["raw_resource_id"] != empty_download["file_ref"]]
+        if download_errors or len(downloaded) != len(descriptors):
             code = (
                 download_errors[0].code
                 if download_errors
@@ -774,11 +786,14 @@ def _collect_case(
         warnings.append({"code": "travel_read_user_exception",
                          "message": "本单按用户明确授权受限审核，商旅页面及未取得附件仍未读取，不代表核验通过。"})
     if skipped_attachment is not None:
-        warnings.append({'code': 'attachment_skipped_by_user', 'resource_id': skipped_attachment['resource_id'],
+        zero_byte = skipped_attachment['read_status'] == 'skipped_zero_byte'
+        warnings.append({'code': 'attachment_skipped_zero_byte' if zero_byte else 'attachment_skipped_by_user',
+                         'resource_id': skipped_attachment['resource_id'],
                          'source_field_path': skipped_attachment['source_field_path'],
-                         'message': '附件按本次用户授权跳过，内容未核实，须在预审意见中列明。'})
+                         'message': 'OA 文件记录与下载均为零字节，附件未读，须在预审意见中列明。'
+                                    if zero_byte else '附件按本次用户授权跳过，内容未核实，须在预审意见中列明。'})
     empty_fields = {}
-    if (config.get("flow_key") in {"general_expense", "tpm_small_marketing_fee"} and not logical_resources
+    if (config.get("flow_key") in {"general_expense", "small_marketing_fee", "tpm_small_marketing_fee"} and not logical_resources
             and skipped_attachment is None
             and not authority_facts and not invoice_evidence.get("invoices")):
         empty_fields = official_sql.confirmed_empty_attachment_fields(
@@ -811,7 +826,7 @@ def _collect_case(
                     or field["code"] in {"glfp", "fpfj"}))):
         empty_evidence_refs = [f"material:declared_fields[{index}].empty_source"
                                for index, field in enumerate(declared_fields) if field["path"] in empty_fields]
-        if not empty_evidence_refs:
+        if not empty_evidence_refs and config.get("flow_key") != "small_marketing_fee":
             empty_evidence_refs = [f"material:declared_fields[{index}]"
                                    for index, field in enumerate(declared_fields)
                                    if field["name"] == "附件数量" and field["value"].strip() == "0"]

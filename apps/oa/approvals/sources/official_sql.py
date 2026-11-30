@@ -210,6 +210,7 @@ def _attachment_placeholder_html(value: str, *, field_code: str = '') -> bool:
 def confirmed_empty_attachment_fields(data: dict, *, request_id: str, workflow_key: str) -> dict[str, dict[str, str]]:
     sources = {
         "general_expense": ("formtable_main_569", {"scfj", "fj", "glfp"}),
+        "small_marketing_fee": ("formtable_main_568", {"fj", "glfp"}),
         "tpm_small_marketing_fee": ("formtable_main_912", {"fj", "glfp"}),
         "overseas_invoice": ("formtable_main_1295", {"scfp"}),
     }
@@ -245,7 +246,8 @@ def confirmed_empty_attachment_fields(data: dict, *, request_id: str, workflow_k
                 continue
             if ({field["field_name"] for field in fields} != codes or len(fields) != len(codes)
                     or any(field["read_status"] not in (
-                               {"empty", "unresolved"} if workflow_key == "overseas_invoice" else {"unresolved"})
+                               {"empty", "unresolved"} if workflow_key in {"overseas_invoice", "small_marketing_fee"}
+                               else {"unresolved"})
                            or field["raw_value"].strip() not in (
                                {"", "[]"} if workflow_key == "tpm_small_marketing_fee" and field["field_name"] == "fj" else {""})
                            or not _attachment_placeholder_html(field["attachment_html"]) for field in fields)):
@@ -281,6 +283,26 @@ def workflow_attachment_document(request_id: str, file_id: str) -> str:
         return ""
     doc_id = str(rows[0].get("docid") or "")
     return doc_id if re.fullmatch(r"[1-9][0-9]*", doc_id) else ""
+
+
+def tpm_zero_byte_attachment(request_id: str, file_id: str) -> dict:
+    if not all(re.fullmatch(r"[1-9][0-9]*", value) for value in (request_id, file_id)):
+        return {}
+    try:
+        rows = _query_rows("tpm_zero_byte_attachment",
+                           {"request_id": int(request_id), "file_id": int(file_id)}, require_connection=True)
+    except RuntimeError:
+        return {}
+    if len(rows) != 1:
+        return {}
+    row = rows[0]
+    detail_id, document_id = str(row.get("detail_id")), str(row.get("docid"))
+    if (str(row.get("requestid")) != request_id or str(row.get("imagefileid")) != file_id
+            or str(row.get("filesize")).strip() != "0"
+            or not all(re.fullmatch(r"[1-9][0-9]*", value) for value in (detail_id, document_id))):
+        return {}
+    return {"source": "official_sql", "detail_id": detail_id,
+            "document_id": document_id, "size_bytes": 0}
 
 
 def document_ofd_attachment_matches(document_id: str, file_id: str) -> bool:

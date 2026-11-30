@@ -105,6 +105,49 @@ def test_collection_reuses_confirmed_official_empty_fields(monkeypatch):
     assert [field['read_status'] for field in material['declared_fields']] == ['empty'] * 3
 
 
+@pytest.mark.parametrize('official_invoice', [None, '987'])
+def test_small_marketing_fee_only_skips_confirmed_empty_attachments(tmp_path, monkeypatch, official_invoice):
+    config = {'flow_key': 'small_marketing_fee', 'workflow_id': '195020',
+              'workflow_name': '小额市场费用报销申请流程'}
+
+    class MarketingFeeApi(EmptyOaApi):
+        def request_context(self, request_id):
+            workflow, resources = super().request_context(request_id)
+            workflow['workflowBaseInfo'].update(workflowId=config['workflow_id'], workflowName=config['workflow_name'])
+            workflow['workflowMainTableInfo']['tableDBName'] = 'formtable_main_568'
+            workflow['workflowMainTableInfo']['requestRecords'] = [{'workflowRequestTableFields': [
+                {'fieldName': 'fjsl', 'fieldShowName': '附件数量', 'fieldShowValue': '0'},
+            ]}]
+            table, = workflow['workflowDetailTableInfos']
+            table['tableDBName'] = 'formtable_main_568_dt1'
+            record, = table['workflowRequestTableRecords']
+            record['workflowRequestTableFields'].pop(0)
+            for field in record['workflowRequestTableFields']:
+                field['fieldShowValue'] = ''
+            return workflow, resources
+
+    def query(name, params, *, require_connection):
+        assert name == 'small_marketing_fee_attachment_fields'
+        assert params == {'request_id': 12, 'detail_id': 7} and require_connection
+        return [{'requestid': '12', 'detail_id': '7', 'fj': None, 'glfp': official_invoice}]
+
+    monkeypatch.setattr(official_sql, '_query_rows', query)
+    material = collect_case('12', oa_api=MarketingFeeApi(), configs=[config],
+                            allow_browser_download=False, source_policy=POLICY)
+    material_file = tmp_path / 'material.json'
+    material_file.write_text(json.dumps(material))
+    report = attachment_recognition.recognize(material_file=material_file, output_dir=tmp_path / 'recognized')
+
+    if official_invoice is None:
+        assert report['status'] == 'skipped'
+        assert report['reason'] == 'official_no_attachments'
+        assert [field['read_status'] for field in material['declared_fields'] if field['code'] in {'fj', 'glfp'}] == ['empty', 'empty']
+    else:
+        assert report['status'] == 'failed'
+        assert report['error_code'] == 'attachment_content_empty'
+        assert 'attachment_presence' not in material
+
+
 @pytest.mark.parametrize('entry', ['api', 'cli'])
 def test_recognizer_skips_official_empty_material_without_model(tmp_path, monkeypatch, capsys, entry):
     monkeypatch.setattr(official_sql, '_query_rows', lambda *_a, **_k: [{

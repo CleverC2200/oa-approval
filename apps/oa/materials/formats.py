@@ -794,21 +794,36 @@ def _mpo_jpeg_frame(source: Path, image, index: int) -> bytes:
     image.seek(index)
     frame_offset = image.offset
     size = image.mpinfo[0xB002][index]['Size']
-    if size < 4 or size > source.stat().st_size - frame_offset:
+    file_size = source.stat().st_size
+    if size < 4 or size > file_size - frame_offset:
         raise ValueError('attachment_mpo_frame_invalid')
-    overlaps_next_frame = False
+    next_offset = None
+    verify_jpeg_boundary = False
     if index + 1 < image.n_frames:
         image.seek(index + 1)
         next_offset = image.offset
         image.seek(index)
-        overlaps_next_frame = frame_offset < next_offset < frame_offset + size
-        if overlaps_next_frame:
+        verify_jpeg_boundary = next_offset > frame_offset
+        if frame_offset < next_offset < frame_offset + size:
             size = next_offset - frame_offset
     with source.open('rb') as stream:
         stream.seek(frame_offset)
         raw = stream.read(size)
-    if len(raw) != size or not raw.startswith(b'\xff\xd8') or not raw.endswith(b'\xff\xd9'):
-        raise ValueError('attachment_mpo_frame_invalid')
+        if len(raw) == size and (frame := _independent_mpo_jpeg(raw, verify_jpeg_boundary)):
+            return frame
+        if next_offset is not None and frame_offset + size < next_offset <= file_size - 4:
+            stream.seek(next_offset)
+            if stream.read(2) == b'\xff\xd8':
+                stream.seek(frame_offset)
+                raw = stream.read(next_offset - frame_offset)
+                if len(raw) == next_offset - frame_offset and (frame := _independent_mpo_jpeg(raw, True)):
+                    return frame
+    raise ValueError('attachment_mpo_frame_invalid')
+
+
+def _independent_mpo_jpeg(raw: bytes, verify_jpeg_boundary: bool) -> bytes | None:
+    if not raw.startswith(b'\xff\xd8') or not raw.endswith(b'\xff\xd9'):
+        return None
     offset = 2
     while offset + 4 <= len(raw):
         start = offset
@@ -824,7 +839,7 @@ def _mpo_jpeg_frame(source: Path, image, index: int) -> bytes:
         if length < 2 or offset + length > len(raw):
             break
         if marker == 0xDA:
-            if not overlaps_next_frame or _jpeg_scan_ends_at_boundary(raw, offset + length):
+            if not verify_jpeg_boundary or _jpeg_scan_ends_at_boundary(raw, offset + length):
                 return raw
             break
         if marker == 0xE2 and raw[offset + 2:offset + 6] == b'MPF\0':
@@ -832,7 +847,7 @@ def _mpo_jpeg_frame(source: Path, image, index: int) -> bytes:
             offset = start
         else:
             offset += length
-    raise ValueError('attachment_mpo_frame_invalid')
+    return None
 
 
 def _convert_image(source: _ConversionSource, *, out_dir: Path) -> _ConversionResult:

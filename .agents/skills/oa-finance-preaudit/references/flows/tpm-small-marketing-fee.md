@@ -8,6 +8,8 @@ AI 只形成预审意见，不批准、不退回。判断来自当前流程可�
 
 ## 单附件例外
 
+TPM 传输留下单份零字节附件时，采集同时核对 OA 文件记录、当前费用明细归属和实际下载字节数。确认三者一致后跳过该附件。下载超时、仅下载结果为空或其余附件也读取失败时，沿用技术失败分支。
+
 用户明确授权跳过本次 TPM 单据的一份损坏附件时，将申请号、OA 数字附件 ID 和授权原文保存在本地 JSON，通过 `collect --expected-task-id <任务ID> --attachment-read-exception-file <本地JSON>` 提供。字段为 `request_id`、`resource_id` 和 `authorization_note`，值均为字符串。授权仅用于本次采集。
 
 冻结材料的 `attachment_read_exception` 保留未读附件及其表单位置。其余附件与关联发票原件继续完整取得和核对。在附件完整性项写明「附件 <ID> 未读取」及实际影响，审核结果使用 `business_pending`。只有本单获得真实写入授权时才提交预审意见。

@@ -208,6 +208,21 @@ SQL_TEMPLATES: dict[str, SqlTemplate] = {
         max_rows=2,
         timeout_sec=5,
     ),
+    "small_marketing_fee_attachment_fields": SqlTemplate(
+        name="small_marketing_fee_attachment_fields",
+        purpose="按当前小额市场费用流程与精确明细身份核对附件及发票引用空值",
+        sql="""
+            select m.requestid, d.id as detail_id, d.fj, d.glfp
+            from ecology.formtable_main_568 m
+            join ecology.formtable_main_568_dt1 d on d.mainid = m.id
+            where m.requestid = :request_id
+              and d.id = :detail_id
+              and rownum <= 2
+        """,
+        params=("request_id", "detail_id"),
+        max_rows=2,
+        timeout_sec=5,
+    ),
     "tpm_small_marketing_fee_attachment_fields": SqlTemplate(
         name="tpm_small_marketing_fee_attachment_fields",
         purpose="按当前TPM流程与精确明细身份核对附件及发票引用空值",
@@ -235,6 +250,23 @@ SQL_TEMPLATES: dict[str, SqlTemplate] = {
               and rownum <= 2
         """,
         params=("request_id", "detail_id"),
+        max_rows=2,
+        timeout_sec=5,
+    ),
+    "tpm_zero_byte_attachment": SqlTemplate(
+        name="tpm_zero_byte_attachment",
+        purpose="核对零字节 TPM 附件的申请、明细、文档和文件归属",
+        sql="""
+            select m.requestid, d.id as detail_id, di.docid, i.imagefileid, i.filesize
+            from ecology.imagefile i
+            join ecology.docimagefile di on di.imagefileid = i.imagefileid
+            join ecology.formtable_main_912_dt1 d
+              on instr(',' || replace(d.fj, ' ', '') || ',', ',' || to_char(di.docid) || ',') > 0
+            join ecology.formtable_main_912 m on m.id = d.mainid
+            where m.requestid = :request_id and i.imagefileid = :file_id
+              and rownum <= 2
+        """,
+        params=("request_id", "file_id"),
         max_rows=2,
         timeout_sec=5,
     ),

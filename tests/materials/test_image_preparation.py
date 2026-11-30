@@ -33,18 +33,21 @@ def request_bytes(request):
     return base64.b64decode(url.split(',', 1)[1])
 
 
-@pytest.mark.parametrize('frame_layout', ['normal', 'overlap', 'gap'])
+@pytest.mark.parametrize('frame_layout', ['normal', 'overlap', 'short', 'short_embedded_eoi', 'gap',
+                                          'short_gap', 'exact_gap', 'padding'])
 def test_prepare_recognize_mpo_keeps_original_jpeg_frames_and_source_ownership(tmp_path, requests, frame_layout):
     source = tmp_path / 'photos.jpg'
+    embedded_marker = b'comment-start\xff\xd9'
+    comment = embedded_marker + b'comment-end' if frame_layout == 'short_embedded_eoi' else b''
     with Image.frombytes('RGB', (96, 64), Random(0).randbytes(96 * 64 * 3)) as first:
         with Image.new('RGB', (48, 32), 'blue') as second:
-            first.save(source, format='MPO', save_all=True, append_images=[second], quality=90)
+            first.save(source, format='MPO', save_all=True, append_images=[second], quality=90, comment=comment)
     if frame_layout != 'normal':
         with Image.open(source) as image:
             primary_size = image.mpinfo[0xB002][0]['Size']
             secondary = image.mpinfo[0xB002][1]
         original = source.read_bytes()
-        gap = b'junk\xff\xd9' if frame_layout == 'gap' else b''
+        gap = b'junk\xff\xd9' if frame_layout.endswith('gap') or frame_layout == 'padding' else b''
         if gap:
             entry = struct.pack('<LLLHH', 0, secondary['Size'], secondary['DataOffset'], 0, 0)
             assert original.count(entry) == 1
@@ -53,11 +56,17 @@ def test_prepare_recognize_mpo_keeps_original_jpeg_frames_and_source_ownership(t
             original = original[:primary_size] + gap + original[primary_size:]
         entry = struct.pack('<LLLHH', 0x030000, primary_size, 0, 0, 0)
         assert original.count(entry) == 1
-        source.write_bytes(original.replace(entry, struct.pack('<LLLHH', 0x030000,
-                                                               primary_size + len(gap) + 32, 0, 0, 0)))
+        declared_size = primary_size - 32 if frame_layout.startswith('short') else primary_size + len(gap) + 32
+        if frame_layout == 'padding':
+            declared_size = primary_size
+        elif frame_layout == 'exact_gap':
+            declared_size = primary_size + len(gap)
+        elif frame_layout == 'short_embedded_eoi':
+            declared_size = original.index(embedded_marker) + len(embedded_marker)
+        source.write_bytes(original.replace(entry, struct.pack('<LLLHH', 0x030000, declared_size, 0, 0, 0)))
     original = source.read_bytes()
     result = prepare(files=[source], output_dir=tmp_path / 'prepared')
-    if frame_layout == 'gap':
+    if frame_layout.endswith('gap'):
         assert result['status'] == 'failed'
         assert result['error_code'] == 'attachment_mpo_frame_invalid'
         assert source.read_bytes() == original
