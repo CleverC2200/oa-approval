@@ -649,7 +649,8 @@ def download_resources(
     if errors:
         return DownloadResult((), errors, "blocked")
     targets = [
-        dict(resource, _workflow_request_id=str(request_id).strip())
+        dict(resource, _workflow_request_id=str(request_id).strip(),
+             _tpm_zero_byte_exception=flow_key == "tpm_small_marketing_fee" and not resource.get("_invoice_original"))
         for resource in targets
     ]
     if not targets:

@@ -53,6 +53,7 @@ def service(tmp_path, api=None, *, predictor=None):
 @pytest.fixture
 def tpm_attachment_approval(tmp_path, monkeypatch):
     from PIL import Image
+    from apps.oa.approvals.sources import downloads as transfer
 
     from apps.oa.approvals.collection import case
     from apps.oa.approvals.sources.download_errors import DownloadError, Downloaded, Failed
@@ -65,6 +66,7 @@ def tpm_attachment_approval(tmp_path, monkeypatch):
         field_code = 'fj'
         log_annex = ''
         unlisted_resources = ()
+        zero_byte_files = ()
 
         def request_context(self, request_id):
             fields = [{
@@ -89,12 +91,21 @@ def tpm_attachment_approval(tmp_path, monkeypatch):
         calls.append(resource_id)
         if resource_id in broken:
             return Failed(DownloadError('attachment_download_failed', 'Synthetic damaged attachment'))
+        if resource_id in api.zero_byte_files:
+            reader = transfer.DownloadTransfer(POLICY)
+            url = reader.normalize_download_url(resource['downloadUrl'])
+            return reader.native({**resource, '_ephemeral_cookie_header': 'synthetic-session'}, url,
+                                 dest_dir=dest_dir, timeout_sec=1)
         path = dest_dir / resource['name']
         Image.new('RGB', (2, 2)).save(path)
         return Downloaded(path)
 
     monkeypatch.setenv('OA_FINANCE_PREAUDIT_CACHE_DB', str(tmp_path/'cache.sqlite3'))
-    monkeypatch.setattr(case.attachments, 'build_download_sources', lambda _policy: download_sources(download))
+    def browser(*_args, **_kwargs):
+        return Failed(DownloadError('attachment_download_failed', 'Synthetic browser fallback failed'))
+
+    monkeypatch.setattr(case.attachments, 'build_download_sources',
+                        lambda _policy: download_sources(download, browser=browser))
     monkeypatch.setattr(case.invoice_buyers, 'read_invoice_buyers', lambda *_args, **_kwargs: {
         'read_status': 'not_applicable', 'invoices': [],
     })
@@ -186,6 +197,85 @@ def test_tpm_exception_does_not_hide_other_failed_attachments(tpm_attachment_app
         app.collect(run_id, expected_task_id=1, **({'attachment_read_exception': scope} if explicit else {}))
     assert sorted(calls) == (['902'] if explicit else ['901', '902'])
     assert app.store.get_task(1)['status'] == 'failed'
+
+
+@pytest.mark.parametrize(('official_size', 'redirected_file', 'conflict', 'content_length'), [
+    ('0', '901', False, '0'), ('25', '901', False, '0'), (None, '901', False, '0'),
+    ('0', '902', False, '0'), ('0', '901', True, '0'), ('0', '901', False, '25'),
+])
+def test_tpm_zero_byte_download_requires_official_size_and_rechecks_before_submit(
+        tpm_attachment_approval, monkeypatch, official_size, redirected_file, conflict, content_length):
+    from io import BytesIO
+    from apps.oa.approvals.sources import downloads, official_sql
+
+    app, api, run_id, _, calls, broken = tpm_attachment_approval
+    api.resources = {'901': 'photo.jpg', '902': 'photo.png'}
+    api.urls = {'901': '/weaver/weaver.file.FileDownload?fileid=901'}
+    api.zero_byte_files = ('901',)
+    broken.clear()
+    request_context = api.request_context
+
+    def workflow_context(request_id):
+        workflow, resources = request_context(request_id)
+        workflow['workflowMainTableInfo'] = {'tableDBName': 'formtable_main_912'}
+        table, = workflow['workflowDetailTableInfos']
+        table['tableDBName'] = 'formtable_main_912_dt1'
+        detail, = table['workflowRequestTableRecords']
+        detail.update(recordOrder='7', workflowRequestTableFields=[
+            {'fieldName': 'fj', 'fieldShowName': '附件', 'fieldValue': '',
+             'fieldShowValue': '[该字段暂不支持]'},
+        ])
+        if conflict:
+            detail['workflowRequestTableFields'].append({
+                'fieldName': 'fpfj', 'fieldShowName': '发票附件',
+                'filedHtmlShow': '<a href="/news/download.do?fileid=901&filename=photo.jpg">photo.jpg</a>',
+            })
+        return workflow, resources
+
+    def query(name, params, *, require_connection):
+        assert name == 'tpm_zero_byte_attachment'
+        assert params == {'request_id': 101, 'file_id': 901} and require_connection
+        if official_size is None:
+            raise RuntimeError('official_sql_read_failed')
+        return [{'requestid': '101', 'detail_id': '7', 'docid': '81',
+                 'imagefileid': '901', 'filesize': official_size}]
+
+    def http_response(request, **_kwargs):
+        response = BytesIO()
+        response.geturl = lambda: request.get_full_url().replace('fileid=901', f'fileid={redirected_file}')
+        response.getcode = lambda: 200
+        response.headers = {'Content-Length': content_length}
+        return response
+
+    monkeypatch.setattr(api, 'request_context', workflow_context)
+    monkeypatch.setattr(official_sql, '_query_rows', query)
+    monkeypatch.setattr(downloads.safe_http, 'urlopen', http_response)
+    if official_size != '0' or redirected_file != '901' or conflict or content_length != '0':
+        with pytest.raises(RuntimeError, match='attachment_download_failed'):
+            app.collect(run_id, expected_task_id=1)
+        assert app.store.get_task(1)['status'] == 'failed'
+        return
+
+    result = app.collect(run_id, expected_task_id=1)
+    material = json.loads(Path(result['material_file']).read_text())
+    assert sorted(calls) == ['901', '902']
+    assert [item['resource_id'] for item in material['resources']] == ['902']
+    exception = material['attachment_read_exception']
+    assert exception['attachment']['source_field_path'] == 'detail[0].row[0].field[0]'
+    assert exception['attachment']['read_status'] == 'skipped_zero_byte'
+    assert Path(exception['downloaded_file']['path']).read_bytes() == b''
+    assert exception['zero_byte_source'] == {
+        'source': 'official_sql', 'detail_id': '7', 'document_id': '81', 'size_bytes': 0}
+    report = recognition_report(app.store.get_task(1))
+    app.dispatch_review(run_id, expected_task_id=1, agent_id='reviewer',
+                        agent_workflow_key='tpm_small_marketing_fee', recognition=report)
+    assessment = {**completed_review(app, 1), 'status': 'business_pending', 'rule_basis': 'TPM 单附件例外'}
+    opinion = '附件完整性：附件 901 未读取，定位照片待核。'
+    assert deliver_and_submit(app, 1, opinion=opinion, recognition=report, review_assessment=assessment)['status'] == 'preview'
+    official_size = '25'
+    with pytest.raises(ValueError, match='attachment_read_exception_target_changed'):
+        app.submit(1, confirm_write=True)
+    assert not api.posts and not app.inspect(1)['submissions']
 
 
 def test_tpm_exception_only_attachment_still_has_an_unread_record(tpm_attachment_approval, tmp_path):
