@@ -832,6 +832,7 @@ def test_overseas_authorized_no_invoice_preserves_fields_and_has_independent_con
     api.request_context = lambda request_id: (data,[])
     def post(request_id,remark,details,*,fields_by_row):
         assert fields_by_row == {}
+        assert remark == '本单未上传发票，发票字段保留原值。'
         api.posts.append((request_id,details))
         api.rows = []
         api.handled = [{"request_id":request_id,"handled_at":datetime.now(timezone.utc).isoformat() if handled_time == "fresh" else handled_time}]

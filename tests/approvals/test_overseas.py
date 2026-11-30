@@ -328,7 +328,7 @@ def test_first_invoice_missing_date_keeps_original_without_fallback(case, field,
     recognized['invoices'][0][field].update(status='missing', value=None, quote='Not stated')
     plan = invoice.build_plan(material, recognized)
     assert physical not in plan['updates'][0]['values']
-    assert '首张发票未列明' + invoice.LABELS[field] in plan['remark']
+    assert f'⚠️ 第1行首张发票未列明{invoice.LABELS[field]}，原值保留。' in plan['remark'].splitlines()
     patched = invoice.patched_workflow(data, material['snapshot'], plan)
     record = patched['workflowDetailTableInfos'][0]['workflowRequestTableRecords'][0]
     assert next(field['fieldValue'] for field in record['workflowRequestTableFields']
@@ -350,13 +350,23 @@ def test_exact_field_mapping_required_for_new_fields(case, problem):
         invoice.snapshot(data, resources, origins=POLICY.attachments)
 
 
-def test_unresolved_human_selection_is_reported_without_using_browser_id(case):
+@pytest.mark.parametrize('with_other_table', [False, True])
+def test_unresolved_human_selection_is_reported_without_using_browser_id(case, with_other_table):
     data, resources, _, material, recognized = case()
-    fields = data['workflowDetailTableInfos'][0]['workflowRequestTableRecords'][0]['workflowRequestTableFields']
+    tables = data['workflowDetailTableInfos']
+    fields = tables[0]['workflowRequestTableRecords'][0]['workflowRequestTableFields']
     next(field for field in fields if field['fieldName'] == 'chosen_po').pop('fieldShowValue')
+    if with_other_table:
+        tables.insert(0, {'tableDBName': 'payment_details', 'workflowRequestTableRecords': [
+            {'recordOrder': 1, 'workflowRequestTableFields': [{'fieldName': 'amount', 'fieldValue': '3.20'}]},
+        ]})
     material['snapshot'] = invoice.snapshot(data, resources, origins=POLICY.attachments)
     recognized['material_digest'] = invoice.digest(material)
-    assert '人工所选采购订单号未确认' in invoice.build_plan(material, recognized)['remark']
+    location = '明细表2第1行' if with_other_table else '第1行'
+    assert invoice.build_plan(material, recognized)['remark'].splitlines() == [
+        '已回填可确认的发票字段。',
+        f'⚠️ {location}所选采购订单号待核。',
+    ]
 
 
 def test_submit_adapter_sends_mapped_invoice_fields_and_rejects_human_selection(case, monkeypatch):
@@ -404,6 +414,7 @@ def test_multi_invoice_collect_preview_submit_and_postcheck(case, tmp_path, monk
         def submit_invoice(self, request_id, remark, details, *, fields_by_row):
             assert fields_by_row == {('formtable_main_1295_dt1', '1'): {
                 'fpje', 'fphm', 'fpdqr', 'custom_date', 'custom_invoice_po'}}
+            assert remark == preview['opinion']
             if po_problem:
                 assert '❌' in remark
                 assert ('采购订单号为空' if po_problem == 'missing' else '与所选采购订单号001234不一致') in remark
@@ -441,6 +452,11 @@ def test_multi_invoice_collect_preview_submit_and_postcheck(case, tmp_path, monk
         'custom_date': '2026-10-20', 'custom_invoice_po': {
             None: '001234,001234', 'missing': '001234', 'mismatch': '001234,009999'}[po_problem]}}]
     assert preview['field_plan']['remark'] == preview['opinion']
+    if po_problem:
+        outcome = ('采购订单号为空' if po_problem == 'missing'
+                   else '采购订单号009999与所选采购订单号001234不一致')
+        assert preview['opinion'].splitlines() == [
+            '已回填可确认的发票字段。', f'❌ 第1行第2张发票{outcome}。']
     assert posts == []
     with pytest.raises(ValueError, match='overseas_authorization_required'):
         deliver_and_submit(app, task['task_id'], recognition=recognized, confirm_write=True, review_assessment=completed_review(app, task['task_id']))
@@ -557,6 +573,7 @@ def test_default_overseas_write_uses_one_fresh_adapter_for_preflight_and_verific
     class InvoiceApi(ReadApi):
         def submit_invoice(self, request_id, remark, details, *, fields_by_row):
             self.require_current_token()
+            assert remark == preview['opinion']
             posts.append(details)
             for table in details:
                 records = next(item for item in data['workflowDetailTableInfos']
@@ -581,6 +598,14 @@ def test_default_overseas_write_uses_one_fresh_adapter_for_preflight_and_verific
     recognition = {'material_digest': invoice.digest(material), 'invoices': [
         reading(item['resource_id'], item['sha256'], '10.10', 'INV-' + item['resource_id'])
         for item in material['attachments']]}
+    preview = deliver_and_submit(app, task['task_id'], recognition=recognition)
+    build_plan = invoice.build_plan
+    monkeypatch.setattr(invoice, 'build_plan',
+        lambda material, recognition: {**build_plan(material, recognition), 'remark': '改版后的回填意见。'})
+    repeated = app.deliver(task['task_id'], agent_id='reviewer', material_file=task['material_file'],
+        material_sha256=task['material_sha256'], recognition=recognition,
+        review_assessment=completed_review(app, task['task_id']))
+    assert repeated['review_id'] == preview['review_id']
     result = deliver_and_submit(app, task['task_id'], recognition=recognition, confirm_write=True, allow_overseas=True, review_assessment=completed_review(app, task['task_id']))
     assert result['status'] == 'submitted'
     assert result['fields_match'] is True
@@ -664,4 +689,4 @@ def test_purchase_order_aliases_with_multiple_candidates_remain_unresolved(case)
     material['snapshot'] = invoice.snapshot(data, resources, origins=POLICY.attachments)
     recognized['material_digest'] = invoice.digest(material)
     assert material['snapshot']['rows'][0]['purchase_order']['read_status'] == 'unresolved'
-    assert '人工所选采购订单号未确认' in invoice.build_plan(material, recognized)['remark']
+    assert '第1行所选采购订单号待核' in invoice.build_plan(material, recognized)['remark']
