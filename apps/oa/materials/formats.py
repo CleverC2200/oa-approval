@@ -650,7 +650,13 @@ def ofd_invoice_fact(path: Path) -> Dict[str, Any]:
     texts = _ofd_texts(path)
     if not texts:
         raise ValueError("OFD未抽取到文本内容")
-    invoice_id = _first_matching_text(texts, r"^\d{20}$")
+    invoice_id = ""
+    for text in texts:
+        labeled_number = re.fullmatch(r"发票号码\s*[:：]\s*([0-9]{20})", text)
+        if labeled_number:
+            invoice_id = labeled_number.group(1)
+            break
+    invoice_id = invoice_id or _first_matching_text(texts, r"^\d{20}$")
     companies = [
         text for text in texts if "公司" in text and not re.search(r"名称|识别号", text)
     ]
