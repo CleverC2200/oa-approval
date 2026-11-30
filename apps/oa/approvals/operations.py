@@ -302,7 +302,7 @@ class Approval:
             recognition = json.loads(task['recognition_json'] or 'null')
         if task['status'] in {'reviewed', 'preview'}:
             if task['workflow_key'] == 'overseas_invoice':
-                opinion = business.build_plan(json.loads(task['material_json']), recognition)['remark']
+                opinion = self.store.latest_review(task_id)['opinion']
             review = self.store.deliver(task_id, agent_id=agent_id, material_file=material_file,
                 material_sha256=material_sha256, opinion=opinion, recognition=recognition,
                 observations=observations, assessment=review_assessment)
@@ -403,7 +403,7 @@ class Approval:
             opinion = review['opinion']
             plan = None
             if task['workflow_key'] == 'overseas_invoice':
-                plan = business.build_plan(material, recognition)
+                plan = {**business.build_plan(material, recognition), 'remark': opinion}
                 if confirm_write and not allow_overseas:
                     raise ValueError('overseas_authorization_required')
             delivery = None

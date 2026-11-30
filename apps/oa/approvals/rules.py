@@ -47,6 +47,7 @@ def freeze_rules(workflow_key, directory):
             selected += [Path("docs/agents") / name for name in (
                 "attachment-recognition.md", "image-compression.md", "invoice-originals.md")]
     selected.append(reference / 'review-assessment.md')
+    selected.append(Path('docs/agents/approval-opinion.md'))
     for relative in selected:
         source = PROJECT / relative
         if not source.is_file():
