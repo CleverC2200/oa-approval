@@ -415,14 +415,14 @@ class _DownloadBatch:
             return (_original_failure(
                 DownloadError("resource_ownership_untrusted", "发票原件归属核验失败"),
                 started, stage="invoice_original_verification"),)
-        for resource in self.targets:
-            if not resource.get("_invoice_original"):
-                continue
+        return self._verify_originals(
+            self.original_context, (resource for resource in self.targets if resource.get("_invoice_original")))
+
+    def _verify_originals(self, context, resources) -> tuple[DownloadError, ...]:
+        for resource in resources:
             started = time.monotonic()
             try:
-                valid = self.sources.originals.verify(
-                    self.original_context, resource, timeout_sec=self.timeout_sec
-                )
+                valid = self.sources.originals.verify(context, resource, timeout_sec=self.timeout_sec)
             except rpa_session.RpaSessionError as error:
                 return (_original_failure(DownloadError(error.code, "发票原件会话核验失败"),
                     started, resource=resource, stage="invoice_original_verification"),)
@@ -449,7 +449,9 @@ class _DownloadBatch:
         if runtime_control.stop_requested():
             return (_stop_error(),)
         if valid:
-            return ()
+            return self._verify_originals(
+                current, (resource for resource in self.targets
+                          if resource.get("_invoice_original", {}).get("oa_display_record_id")))
         return (_original_failure(
             DownloadError("resource_ownership_untrusted", "发票原件批量下载归属已变化"),
             started, stage="invoice_original_verification"),)

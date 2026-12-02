@@ -4,7 +4,7 @@ from collections import Counter
 import json
 
 from apps.oa.approvals.receipts import assess_submission
-from apps.oa.approvals.store import REVIEW_STATUSES, UNFINISHED_STATUSES
+from apps.oa.approvals.store import REVIEW_STATUSES, UNFINISHED_STATUSES, automatic_recovery_exhausted
 
 
 def batch_status(store, run, tasks, owner):
@@ -105,8 +105,12 @@ def batch_status(store, run, tasks, owner):
         },
         'next_candidate': {key: candidate[key] for key in
             ('id', 'request_id', 'workflow_key', 'received_at', 'status')} if candidate is not None else None,
-        'recovery_candidates': recovery_candidates(store, run, tasks),
+        'recovery_candidates': recovery_candidates(store, stored, tasks),
     }
+
+
+def scope_excluded(task):
+    return (task['error'] or '').startswith('scope_excluded_')
 
 
 def isolated_failures(store, run, stored, tasks):
@@ -155,11 +159,16 @@ def isolated_failures(store, run, stored, tasks):
             stage = 'review' if review else 'unrecorded'
             action = '核对原审核或失败记录，补齐证据或修复原因后再申请恢复'
             evidence_file = next(iter(review_evidence), None) or task['material_file']
-        if not attempt and task.get('collection_restart'):
+        if not attempt and scope_excluded(task):
+            action = '保留历史范围排除，按该单的明确授权处理'
+        elif not attempt and task.get('collection_restart'):
             if stage == 'unrecorded':
                 stage = 'collection'
-            action = ('等旧材料清理完成后重新采集' if task['collection_restart'] == 'purge'
-                      else '下一轮按最新待办从头采集')
+            if automatic_recovery_exhausted(task):
+                action = '自动恢复已用完，修复后按该单的新授权重新采集'
+            else:
+                action = ('等旧材料清理完成后重新采集' if task['collection_restart'] == 'purge'
+                          else '下一轮按最新待办从头采集')
         items.append({
             'task_id': task_id, 'request_id': task['request_id'], 'workflow_key': task['workflow_key'],
             'run_id': run_id, 'stage': stage, 'reason': task['error'], 'suggested_action': action,
@@ -171,8 +180,7 @@ def isolated_failures(store, run, stored, tasks):
             'new_count': sum(item['run_id'] == run['id'] for item in items), 'items': items}
 
 
-def recovery_candidates(store, run, tasks):
-    summary = json.loads(run['summary_json'])
+def recovery_candidates(store, summary, tasks):
     known = {task['id'] for task in tasks}
     known.update(item['task_id'] for item in (summary.get('pending') or {}).get('excluded', [])
                  if item.get('reason') == 'historical_failure' and 'task_id' in item)
@@ -183,7 +191,7 @@ def recovery_candidates(store, run, tasks):
             AND NOT EXISTS(SELECT 1 FROM submissions WHERE task_id=tasks.id)
             ORDER BY julianday(received_at),CAST(request_id AS INTEGER),request_id,id"""):
         task = dict(row)
-        if task.get('collection_restart'):
+        if task.get('collection_restart') or automatic_recovery_exhausted(task) or scope_excluded(task):
             continue
         if (task['id'] not in known and task['occurrence'] not in processed
                 or workflows and task['workflow_key'] not in workflows):

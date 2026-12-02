@@ -110,6 +110,35 @@ def test_ready_continuation_can_prioritize_newly_authorized_failure_once(tmp_pat
     assert app.store.get_task(failed['id'])['failure_count'] == 2
 
 
+def test_continuation_keeps_recovery_on_the_authorized_delivery(tmp_path):
+    app = create_demo(tmp_path)
+    row = app.api.rows[0]
+    request_id = row['request_id']
+    original_received = '2026-10-20 12:00:00'
+    row['received_at'] = original_received
+    original = app.pending(request_ids=[request_id])
+    exhausted = finish_one(app, original, fail=True)
+    app.close(original['run_id'])
+    retry = app.pending(request_ids=[request_id], recovery_request_ids=[request_id])
+    assert finish_one(app, retry, fail=True)['id'] == exhausted['id']
+    app.close(retry['run_id'])
+
+    row['received_at'] = '2026-10-21 12:00:00'
+    next_delivery = app.pending(request_ids=[request_id])
+    failed = finish_one(app, next_delivery, fail=True)
+    assert failed['id'] != exhausted['id']
+    app.close(next_delivery['run_id'])
+    recovery = app.pending(batch_size=1, recovery_request_ids=[request_id])
+    assert finish_one(app, recovery, fail=True)['id'] == failed['id']
+    assert app.close(recovery['run_id'], handoff=True)['handoff']['status'] == 'ready'
+
+    row['received_at'] = original_received
+    successor = app.pending(continue_from=recovery['run_id'])
+    assert successor['batch']['task_ids']
+    assert all(task['request_id'] != request_id for task in successor['tasks'])
+    assert app.store.get_task(exhausted['id'])['status'] == 'failed'
+
+
 @pytest.mark.parametrize('with_old_review', [False, True])
 def test_unclaimed_recovery_keeps_priority_across_multiple_small_batches(tmp_path, with_old_review):
     app = create_demo(tmp_path)

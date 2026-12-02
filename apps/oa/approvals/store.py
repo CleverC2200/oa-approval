@@ -41,6 +41,10 @@ def occurrence_key(row):
     return encoded([request_id,operator,"instance",str(instance)] if instance else [request_id,operator,"received",received])
 
 
+def automatic_recovery_exhausted(task):
+    return task['failure_count'] > 1
+
+
 class Store:
     def __init__(self, path, *, read_only=False):
         self.path = Path(path)
@@ -199,16 +203,20 @@ class Store:
                     raise ValueError("pending_identity_missing")
                 occurrence = occurrence_key(row)
                 previous_task = self.connection.execute(
-                    """SELECT id,status,collection_restart,
+                    """SELECT id,status,collection_restart,last_run_id,failure_count,
                         NOT EXISTS(SELECT 1 FROM submissions WHERE task_id=tasks.id) AS never_submitted,
                         EXISTS(SELECT 1 FROM reviews WHERE task_id=tasks.id)
                         AND NOT EXISTS(SELECT 1 FROM submissions WHERE task_id=tasks.id) AS unsubmitted_review
                     FROM tasks WHERE occurrence=?""", (occurrence,)).fetchone()
-                recovering = (previous_task is not None and request_id in (recovery_request_ids or [])
-                              and occurrence not in recovered and (previous_task['status'] == 'failed'
+                recovering = (previous_task is not None and occurrence not in recovered
+                              and (previous_task['status'] == 'failed' and request_id in (recovery_request_ids or [])
                               or previous_task['status'] == 'queued' and previous_task['id'] in pending_recovery))
-                restart = (previous_task is not None and previous_task['collection_restart'] == 'ready'
-                           and previous_task['status'] in {'failed', 'queued'} and previous_task['never_submitted'])
+                restart_ready = (previous_task is not None and previous_task['collection_restart'] == 'ready'
+                                 and previous_task['status'] in {'failed', 'queued'} and previous_task['never_submitted'])
+                restart = restart_ready and not automatic_recovery_exhausted(previous_task)
+                if restart_ready and not restart and previous_task['status'] == 'queued':
+                    prior = json.loads(self.run(previous_task['last_run_id'])['summary_json'])
+                    restart = previous_task['id'] in prior.get('recovery', {}).get('task_ids', [])
                 if previous_task is not None and previous_task['collection_restart'] == 'purge':
                     pending['excluded'].append({'task_id': previous_task['id'], 'request_id': request_id,
                                                 'reason': 'collection_cleanup_pending'})
@@ -219,15 +227,18 @@ class Store:
                         excluded['task_id'] = previous_task['id']
                     pending['excluded'].append(excluded)
                     continue
-                if previous_task and previous_task['status'] == 'failed' and not (retry_failed or recovering or restart):
+                if (previous_task and (previous_task['status'] == 'failed' or restart_ready)
+                        and not (retry_failed or recovering or restart)):
                     pending['excluded'].append({'task_id': previous_task['id'], 'request_id': request_id, 'reason': 'historical_failure'})
                     continue
                 if previous_task and not retry_reviewed and not recovering and (previous_task['status'] == 'preview' or
                         (previous_task['status'] in {'queued', 'reviewed'} and previous_task['unsubmitted_review'])):
                     pending['excluded'].append({'task_id': previous_task['id'], 'request_id': request_id, 'reason': 'unsubmitted_review'})
                     continue
-                if recovering or (previous_task is not None and previous_task['id'] in pending_recovery
-                                  and previous_task['status'] in {'queued', 'preparing', 'prepared', 'reviewing'}):
+                exact_retry = retry_failed and previous_task and previous_task['status'] == 'failed'
+                recovery_in_progress = (previous_task is not None and previous_task['id'] in pending_recovery
+                                        and previous_task['status'] in {'queued', 'preparing', 'prepared', 'reviewing'})
+                if recovering or restart or exact_retry or recovery_in_progress:
                     recovery_tasks.append(previous_task['id'])
                 self.connection.execute("""INSERT INTO requests VALUES (?,?,?,?) ON CONFLICT(request_id)
                     DO UPDATE SET workflow_key=excluded.workflow_key,title=excluded.title,last_seen_at=excluded.last_seen_at""",

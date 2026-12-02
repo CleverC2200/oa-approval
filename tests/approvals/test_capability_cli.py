@@ -56,6 +56,25 @@ def test_recovery_candidates_never_automatically_resend_an_attempted_submission(
     assert len(app.store.details(task['id'])['submissions']) == 1
 
 
+def test_scope_exclusion_remains_visible_without_automatic_recovery(tmp_path):
+    from apps.oa.approvals.client import query
+
+    app = create_demo(tmp_path)
+    run = app.pending(workflows=['general_expense'], batch_size=1)
+    task = run['tasks'][0]
+    collect_for_review(app, run['run_id'], agent_id='reviewer', expected_task_id=task['id'],
+                       agent_workflow_key=task['workflow_key'])
+    app.fail(run['run_id'], task['id'], 'scope_excluded_meeting_expense')
+    app.close(run['run_id'])
+
+    next_run = app.pending(workflows=['general_expense'], batch_size=1, hourly=True)
+    public = query(tmp_path, 'status', run_id=next_run['run_id'], view='batch')
+    assert public['recovery_candidates'] == []
+    assert [(item['task_id'], item['reason']) for item in public['isolated_failures']['items']] == [
+        (task['id'], 'scope_excluded_meeting_expense')]
+    assert app.api.handled == []
+
+
 def test_status_exposes_version_bound_read_progress_without_completing_review(tmp_path):
     from apps.oa.approvals.client import query
     from apps.oa.materials.read import read_page
