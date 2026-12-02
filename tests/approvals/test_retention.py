@@ -268,8 +268,10 @@ def test_successful_retry_cleans_previous_failed_attempt_and_keeps_receipt(tmp_p
     failed_directory = Path(json.loads(receipt.read_text())['material_directory'])
     original = next((failed_directory / 'attachments').iterdir())
     assert original.is_file()
+    app.close(run)
+    assert not original.exists() and receipt.is_file()
     app.collector = collect
-    retry_run = app.pending(request_ids=['101'], retry_failed=True)['run_id']
+    retry_run = app.pending(request_ids=['101'])['run_id']
     retried = collect_for_review(app, retry_run, agent_id='agent-b', expected_task_id=1, agent_workflow_key='travel_expense')
     assert deliver_and_submit(app, 1, opinion='合成意见', confirm_write=True, review_assessment=completed_review(app, 1))['status'] == 'submitted'
     assert len(api.posts) == 1

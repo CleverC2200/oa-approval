@@ -16,7 +16,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from apps.oa.approvals.collection import cache as attachment_cache
-from apps.oa.approvals import attachment_exception, finance_precheck, flows, receipts, retention
+from apps.oa.approvals import attachment_exception, batch_materials, finance_precheck, flows, receipts, retention
 
 from apps.oa.approvals import overseas as business
 from apps.oa.approvals.collection.overseas import snapshot as overseas_snapshot
@@ -149,6 +149,7 @@ class Approval:
                 continue
             item["workflow_key"] = key
             rows.append(item)
+        batch_materials.cleanup(self.store, execute=True)
         run = self.store.start_run(rows,batch_size=batch_size, continue_from=continue_from, retry_failed=retry_failed,
                                   retry_reviewed=retry_reviewed,
                                   recovery_request_ids=recovery_request_ids,
@@ -187,7 +188,7 @@ class Approval:
         directory = self.root / "materials" / str(task["id"]) / uuid4().hex
         directory.mkdir(parents=True)
         try:
-            with attachment_cache.runtime_root(self.root):
+            with attachment_cache.runtime_root(self.root, fresh=decision.get("fresh_collection", False)):
                 if task["workflow_key"] == "overseas_invoice":
                     from apps.oa.approvals.collection import overseas
                     material = overseas.collect(self._api(),task["request_id"],directory,source_policy=self.source_policy)
@@ -564,4 +565,9 @@ class Approval:
     def close(self, run_id, *, handoff=False, stop=None):
         result = self.store.close(run_id, handoff=handoff, stop=stop)
         cleanup = retention.cleanup(self.store, execute=True, closed_run_id=run_id)
+        collections = batch_materials.cleanup(self.store, execute=True)
+        if collections['collection_tasks'] or collections['blocked']:
+            cleanup['collection_cleanup'] = collections
+            with self.store.connection:
+                self.store.record_cleanup(run_id, cleanup)
         return {**result, 'cleanup': cleanup}
