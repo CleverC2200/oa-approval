@@ -26,6 +26,8 @@ def main(argv=None):
     prediction.add_argument('--format', choices=['text', 'json'], default='text')
     cleanup = commands.add_parser('cleanup', help='预览已核实提交的历史材料清理；--execute 执行')
     cleanup.add_argument('--execute', action='store_true')
+    cleanup.add_argument('--finished-runtime', action='store_true', help='清理已关闭轮次的采集失败材料和批次副本')
+    cleanup.add_argument('--batch-directory', type=Path, help='与 --finished-runtime 合用，限定本轮证据目录')
     history = commands.add_parser('anomaly-archive-plan', help='用已核验的历史清单预览异常定时对话归档')
     history.add_argument('--history-file', type=Path, required=True)
     history.add_argument('--current-thread-id', required=True)
@@ -146,7 +148,7 @@ def main(argv=None):
                 print(render_text(result), flush=True)
             return 0 if result['complete'] else 1
         if args.operation == 'cleanup':
-            from apps.oa.approvals import retention
+            from apps.oa.approvals import batch_materials, retention
             from apps.oa.approvals.owner import round_lock
             from apps.oa.approvals.store import Store
             from apps.oa.runtime.paths import PROJECT_ROOT
@@ -156,11 +158,17 @@ def main(argv=None):
                 return 0
             from contextlib import nullcontext
 
-            lock = round_lock(root, shared_root=PROJECT_ROOT / 'runtime') if args.execute else nullcontext()
+            if args.batch_directory is not None and not args.finished_runtime:
+                parser.error('--batch-directory requires --finished-runtime')
+            shared = root.parent if args.finished_runtime and root.name == 'hourly-preaudit' else PROJECT_ROOT / 'runtime'
+            lock = round_lock(root, shared_root=shared) if args.execute else nullcontext()
             with lock:
                 store = Store(root / 'approval.sqlite3', read_only=not args.execute)
                 try:
-                    result = retention.cleanup(store, execute=args.execute, history=True)
+                    if args.finished_runtime:
+                        result = batch_materials.cleanup(store, execute=args.execute, history=True, batch=args.batch_directory)
+                    else:
+                        result = retention.cleanup(store, execute=args.execute, history=True)
                     emit(result)
                 finally:
                     store.connection.close()

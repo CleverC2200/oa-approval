@@ -122,7 +122,7 @@ def isolated_failures(store, run, stored, tasks):
             if row['occurrence'] in processed and row['request_id'] in legacy_processed:
                 failed[row['id']] = dict(row)
     for item in pending.get('excluded', []):
-        if item['reason'] in {'historical_failure', 'continuation_processed'} and 'task_id' in item:
+        if item['reason'] in {'historical_failure', 'continuation_processed', 'collection_cleanup_pending'} and 'task_id' in item:
             row = store.connection.execute(
                 "SELECT * FROM tasks WHERE id=? AND status='failed'", (item['task_id'],)).fetchone()
             if row is not None:
@@ -155,6 +155,11 @@ def isolated_failures(store, run, stored, tasks):
             stage = 'review' if review else 'unrecorded'
             action = '核对原审核或失败记录，补齐证据或修复原因后再申请恢复'
             evidence_file = next(iter(review_evidence), None) or task['material_file']
+        if not attempt and task.get('collection_restart'):
+            if stage == 'unrecorded':
+                stage = 'collection'
+            action = ('等旧材料清理完成后重新采集' if task['collection_restart'] == 'purge'
+                      else '下一轮按最新待办从头采集')
         items.append({
             'task_id': task_id, 'request_id': task['request_id'], 'workflow_key': task['workflow_key'],
             'run_id': run_id, 'stage': stage, 'reason': task['error'], 'suggested_action': action,
@@ -178,6 +183,8 @@ def recovery_candidates(store, run, tasks):
             AND NOT EXISTS(SELECT 1 FROM submissions WHERE task_id=tasks.id)
             ORDER BY julianday(received_at),CAST(request_id AS INTEGER),request_id,id"""):
         task = dict(row)
+        if task.get('collection_restart'):
+            continue
         if (task['id'] not in known and task['occurrence'] not in processed
                 or workflows and task['workflow_key'] not in workflows):
             continue

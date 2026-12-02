@@ -105,6 +105,7 @@ class Store:
         for table, column, definition in (
                 ('tasks', 'recognition_json', 'TEXT'),
                 ('tasks', 'materials_cleanup_pending', 'INTEGER'),
+                ('tasks', 'collection_restart', 'TEXT'),
                 ('reviews', 'delivery_json', "TEXT NOT NULL DEFAULT '{}'")):
             if column not in {row['name'] for row in self.connection.execute(f'PRAGMA table_info({table})')}:
                 self.connection.execute(f'ALTER TABLE {table} ADD COLUMN {column} {definition}')
@@ -198,20 +199,27 @@ class Store:
                     raise ValueError("pending_identity_missing")
                 occurrence = occurrence_key(row)
                 previous_task = self.connection.execute(
-                    """SELECT id,status,
+                    """SELECT id,status,collection_restart,
+                        NOT EXISTS(SELECT 1 FROM submissions WHERE task_id=tasks.id) AS never_submitted,
                         EXISTS(SELECT 1 FROM reviews WHERE task_id=tasks.id)
                         AND NOT EXISTS(SELECT 1 FROM submissions WHERE task_id=tasks.id) AS unsubmitted_review
                     FROM tasks WHERE occurrence=?""", (occurrence,)).fetchone()
                 recovering = (previous_task is not None and request_id in (recovery_request_ids or [])
                               and occurrence not in recovered and (previous_task['status'] == 'failed'
                               or previous_task['status'] == 'queued' and previous_task['id'] in pending_recovery))
-                if occurrence in processed and not recovering:
+                restart = (previous_task is not None and previous_task['collection_restart'] == 'ready'
+                           and previous_task['status'] in {'failed', 'queued'} and previous_task['never_submitted'])
+                if previous_task is not None and previous_task['collection_restart'] == 'purge':
+                    pending['excluded'].append({'task_id': previous_task['id'], 'request_id': request_id,
+                                                'reason': 'collection_cleanup_pending'})
+                    continue
+                if occurrence in processed and not (recovering or restart):
                     excluded = {'request_id': request_id, 'reason': 'continuation_processed'}
                     if previous_task is not None:
                         excluded['task_id'] = previous_task['id']
                     pending['excluded'].append(excluded)
                     continue
-                if previous_task and previous_task['status'] == 'failed' and not (retry_failed or recovering):
+                if previous_task and previous_task['status'] == 'failed' and not (retry_failed or recovering or restart):
                     pending['excluded'].append({'task_id': previous_task['id'], 'request_id': request_id, 'reason': 'historical_failure'})
                     continue
                 if previous_task and not retry_reviewed and not recovering and (previous_task['status'] == 'preview' or
@@ -229,7 +237,8 @@ class Store:
                     ON CONFLICT(occurrence) DO UPDATE SET last_run_id=excluded.last_run_id,last_seen_at=excluded.last_seen_at,
                     status=CASE WHEN tasks.status IN ('queued','preparing','prepared','reviewing','reviewed','failed','preview')
                     THEN 'queued' ELSE tasks.status END,agent_id=NULL,
-                    error=CASE WHEN tasks.status='submitted' THEN 'submitted_pending_confirmation' ELSE tasks.error END""",
+                    error=CASE WHEN tasks.status='submitted' THEN 'submitted_pending_confirmation'
+                    WHEN tasks.collection_restart='ready' THEN NULL ELSE tasks.error END""",
                     (request_id,occurrence,operator,received,workflow,run_id,timestamp,timestamp))
             if batch_size is not None:
                 eligible = [task for task in self.tasks(run_id) if task['status'] == 'queued']
@@ -316,9 +325,10 @@ class Store:
             if candidate['id'] != expected_task_id:
                 return decision('refused', 'expected_task_changed')
             authorization = authorize(candidate) if authorize is not None else None
-            self.connection.execute("UPDATE tasks SET status='preparing',agent_id=NULL,recognition_json=NULL WHERE id=?",
+            self.connection.execute("UPDATE tasks SET status='preparing',agent_id=NULL,recognition_json=NULL,collection_restart=NULL WHERE id=?",
                                     (candidate['id'],))
             return {'run_id': run_id, 'status': 'claimed', 'task': self.get_task(candidate['id']),
+                    **({'fresh_collection': True} if candidate['collection_restart'] == 'ready' else {}),
                     **({'authorization': authorization} if authorize is not None else {})}
 
     def dispatch_review(self, run_id, *, expected_task_id=None, agent_id=None, agent_workflow_key=None, recognition=None):
@@ -406,7 +416,7 @@ class Store:
 
     def fail_collection(self, run_id, task_id, error):
         with self.connection:
-            self.connection.execute("""UPDATE tasks SET status='failed',error=?,failure_count=failure_count+1
+            self.connection.execute("""UPDATE tasks SET status='failed',error=?,failure_count=failure_count+1,collection_restart='purge'
                 WHERE id=? AND last_run_id=? AND status='preparing'
                 AND EXISTS(SELECT 1 FROM runs WHERE id=last_run_id AND status IN ('running','blocked'))""",
                 (error, task_id, run_id))
@@ -444,12 +454,13 @@ class Store:
             frozen_task = self.connection.execute("""UPDATE tasks SET material_file=?,material_sha256=?,frozen_json=?,
                 material_json=?,rule_file=?,status=CASE WHEN status='preparing' THEN ? ELSE status END,
                 error=CASE WHEN status='preparing' THEN ? ELSE error END,
-                failure_count=failure_count+CASE WHEN status='preparing' THEN ? ELSE 0 END
+                failure_count=failure_count+CASE WHEN status='preparing' THEN ? ELSE 0 END,
+                collection_restart=CASE WHEN status='preparing' AND ? THEN 'purge' ELSE collection_restart END
                 WHERE id=? AND last_run_id=? AND status IN ('preparing','failed')
                 AND EXISTS(SELECT 1 FROM runs WHERE id=last_run_id AND status IN ('running','blocked'))""",
                 (str(material_file),material_sha256,encoded(frozen),encoded(material),str(rule_file),
                  'failed' if collection_error is not None else 'prepared',collection_error,
-                 int(collection_error is not None),task_id,run_id))
+                 int(collection_error is not None),int(collection_error is not None),task_id,run_id))
             if frozen_task.rowcount != 1:
                 raise ValueError('collection_run_changed')
             if collection_error is None:
