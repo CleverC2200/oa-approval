@@ -178,11 +178,11 @@ def _authority_facts(
             "source": "invoice_cloud",
             "name": "发票购买方",
             "value": str(item.get("buyer") or ""),
-            "subject_ref": str(item.get("invoice_no") or ""),
+            "subject_ref": _invoice_subject_ref(item),
         }
         for item in invoice_result.get("invoices", [])
         if isinstance(item, dict)
-        and str(item.get("invoice_no") or "").strip()
+        and _invoice_subject_ref(item)
         and str(item.get("buyer") or "").strip()
     )
     if workflow_key in {
@@ -194,11 +194,11 @@ def _authority_facts(
                 "source": "invoice_cloud",
                 "name": "发票销售方",
                 "value": str(item.get("seller") or ""),
-                "subject_ref": str(item.get("invoice_no") or ""),
+                "subject_ref": _invoice_subject_ref(item),
             }
             for item in invoice_result.get("invoices", [])
             if isinstance(item, dict)
-            and str(item.get("invoice_no") or "").strip()
+            and _invoice_subject_ref(item)
             and str(item.get("seller") or "").strip()
         )
     for entry in invoice_result.get("invoice_evidence", {}).get("invoices", []):
@@ -211,9 +211,15 @@ def _authority_facts(
             if field["read_status"] == "present":
                 facts.append({
                     "source": "invoice_cloud", "name": fact_name,
-                    "value": field["value"], "subject_ref": entry["invoice_no"],
+                    "value": field["value"], "subject_ref": _invoice_subject_ref(entry),
                 })
     return facts
+
+
+def _invoice_subject_ref(invoice):
+    if record_id := invoice.get('oa_display_record_id'):
+        return f'发票云记录 {record_id}'
+    return str(invoice.get('invoice_no') or '').strip()
 
 
 def _trip_content_id(resource: dict[str, Any]) -> str:

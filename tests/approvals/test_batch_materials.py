@@ -50,6 +50,42 @@ def test_closed_collection_reruns_from_source_only_on_next_pending_snapshot(tmp_
     assert not api.posts
 
 
+@pytest.mark.parametrize('recovery_kind', ['automatic', 'explicit', 'legacy'])
+def test_failed_collection_recovery_does_not_restart_again(tmp_path, recovery_kind):
+    from apps.oa.approvals.client import query
+
+    app, api = service(tmp_path)
+    api.rows.append({**api.rows[0], 'request_id': '102', 'received_at': '2026-10-22 10:00:00'})
+
+    def failing(*args, **kwargs):
+        raise RuntimeError('invoice_original_coverage_incomplete')
+
+    app.collector = failing
+    recovery_args = {'recovery_request_ids': ['101']} if recovery_kind == 'explicit' else {}
+    for options in ({}, recovery_args):
+        started = app.pending(batch_size=1, hourly=True, **options)
+        assert started['batch']['task_ids'] == [1]
+        with pytest.raises(RuntimeError, match='invoice_original_coverage_incomplete'):
+            app.collect(started['run_id'], expected_task_id=1)
+        assert app.close(started['run_id'])['status'] == 'closed'
+    if recovery_kind == 'legacy':
+        with app.store.connection:
+            app.store.connection.execute("UPDATE runs SET summary_json=json_remove(summary_json,'$.recovery')")
+
+    following = app.pending(batch_size=1, hourly=True)
+    assert following['batch']['task_ids'] == [2]
+    task = app.store.get_task(1)
+    assert task['status'] == 'failed' and task['failure_count'] == 2
+    public = query(tmp_path, 'status', run_id=following['run_id'], view='batch')
+    assert public['recovery_candidates'] == []
+    assert [item['task_id'] for item in public['isolated_failures']['items']] == [1]
+    assert not api.posts
+    app.close(following['run_id'])
+
+    authorized = app.pending(batch_size=1, hourly=True, recovery_request_ids=['101'])
+    assert authorized['batch']['task_ids'] == [1]
+
+
 @pytest.mark.parametrize(('status_file', 'copy_group', 'hourly'), [
     ('status-final.json', 'frozen-evidence', True), ('closed.json', 'preserved', False),
 ])

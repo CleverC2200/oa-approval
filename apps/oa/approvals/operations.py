@@ -120,8 +120,6 @@ class Approval:
             workflows, batch_size, request_ids = (continuation[key] for key in ('workflows', 'batch_size', 'request_ids'))
             if review_slots is None:
                 review_slots = continuation.get('review_slots')
-            recovery_request_ids = list(dict.fromkeys([*(continuation.get('recovery_request_ids') or []),
-                                                      *(recovery_request_ids or [])])) or None
         if retry_failed and not request_ids:
             raise ValueError("retry_failed_requires_request_ids")
         if retry_reviewed and not request_ids:

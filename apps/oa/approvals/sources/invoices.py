@@ -159,6 +159,7 @@ def _failed_result(refs: List[Dict[str, Any]], diagnostics=()) -> Dict[str, Any]
 
 def _bind_invoice_numbers(refs: List[dict], fids: List[str], details: List[dict]) -> List[dict]:
     numbers_by_id = {}
+    record_display_ids = set()
     for ref, fid, detail in zip(refs, fids, details):
         data = detail.get("data") if isinstance(detail, dict) else None
         if not isinstance(data, dict):
@@ -179,14 +180,18 @@ def _bind_invoice_numbers(refs: List[dict], fids: List[str], details: List[dict]
             if grouped or len(declared) != 1:
                 raise ValueError("invoice_number_missing")
             number = declared.pop()
+            if raw_number == '' and _positive_id(raw_id) == fid == number:
+                record_display_ids.add(ref['data_id'])
         numbers_by_id[ref["data_id"]] = number
     groups = {group for ref in refs for group in ref["_number_groups"]}
     for ids, numbers in groups:
         if Counter(numbers_by_id[data_id] for data_id in ids) != Counter(numbers):
             raise ValueError("invoice_number_group_mismatch")
     return [
-        {"data_id": ref["data_id"], "invoice_no": numbers_by_id[ref["data_id"]],
-         "source_field_paths": ref["source_field_paths"], "_linked_field_paths": ref["_linked_field_paths"]}
+        {"data_id": ref["data_id"], "source_field_paths": ref["source_field_paths"],
+         "_linked_field_paths": ref["_linked_field_paths"],
+         **({"invoice_no": "", "oa_display_record_id": numbers_by_id[ref["data_id"]]}
+            if ref["data_id"] in record_display_ids else {"invoice_no": numbers_by_id[ref["data_id"]]})}
         for ref in refs
     ]
 
@@ -341,6 +346,8 @@ def read_invoice_buyers(
             ).get("company")
         )
         invoice = {"invoice_no": ref["invoice_no"], "buyer": buyer}
+        if "oa_display_record_id" in ref:
+            invoice["oa_display_record_id"] = ref["oa_display_record_id"]
         if seller:
             invoice["seller"] = seller
         invoices.append(invoice)
@@ -371,6 +378,7 @@ def original_resource_id(source: dict) -> str:
 
 def _bind_original(data: dict, ref: dict) -> dict | str:
     record_id = _positive_id(data.get('id'))
+    record_display_id = ref.get('oa_display_record_id')
     if not record_id or str(data.get('number')) != ref['invoice_no']:
         return 'invoice_original_record_identity_unverified'
     if data.get('fid') is not None and str(data['fid']) != record_id:
@@ -388,6 +396,12 @@ def _bind_original(data: dict, ref: dict) -> dict | str:
         return 'invoice_original_not_provided'
     files = [item for item in inventory if isinstance(item, dict)
              and item.get('del', 0) in (0, '0')]
+    if record_display_id and (record_display_id != record_id or str(data.get('fid')) != record_id
+                              or not isinstance(native, dict)
+                              or not native.get('doc_id') or not native.get('img_id')
+                              or len(files) != 1 or files[0].get('type') != 'pdf'
+                              or not isinstance(modified, dict) or str(modified.get('fileType')) != '2'):
+        return 'invoice_original_record_reference_unverified'
     if isinstance(native, dict) and native.get('doc_id') is None and native.get('img_id') is None:
         return _bind_official_page_pdf(inventory, files, modified, record_id, ref)
     active = [item for item in files if item.get('type') == 'pdf']
@@ -429,6 +443,8 @@ def _bind_original(data: dict, ref: dict) -> dict | str:
         return 'invoice_original_file_mapping_mismatch'
     source = {'cloud_record_id': record_id, 'cloud_file_id': cloud_file,
               'document_id': doc_id, 'native_file_id': file_id}
+    if record_display_id:
+        source['oa_display_record_id'] = record_display_id
     if converted_ofd:
         source.update(original_cloud_file_id=original_file, representation='official_pdf')
     if file_type != 'pdf':
