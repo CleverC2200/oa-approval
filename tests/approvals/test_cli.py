@@ -301,14 +301,23 @@ def test_demo_runs_collect_preview_submit_and_postcheck(tmp_path, monkeypatch):
     try:
         started = json.loads(process.stdout.readline())
 
-        def invoke(*arguments):
+        def invoke(*arguments, code=0):
             result = subprocess.run(command(tmp_path, *arguments), cwd=PROJECT,
                                     capture_output=True, text=True, timeout=20)
-            assert result.returncode == 0, result.stdout + result.stderr
+            assert result.returncode == code, result.stdout + result.stderr
             return json.loads(result.stdout)
 
         task = review_cli(tmp_path, invoke, str(started['tasks'][0]['id']), 'travel-reviewer', started['tasks'][0]['workflow_key'])
+        def copy_args(task):
+            return ['copy-materials', '--run-id', started['run_id'], '--task-id', str(task['task_id']),
+                    '--material-sha256', task['material_sha256']]
+
         assert task['workflow_key'] == 'travel_expense'
+        assert invoke(*copy_args(task)[:-1], '0' * 64, code=1)['error'] == 'copy_material_binding_changed'
+        copied = invoke(*copy_args(task))
+        assert copied['status'] == 'copied' and invoke(*copy_args(task)) == copied
+        copy = Path(copied['directory'])
+        assert (copy / 'material.json').read_bytes() == Path(task['material_file']).read_bytes()
         material = json.loads(Path(task['material_file']).read_text())
         assert len(material['prepared']['images']) == 1
         assert material['resources'][0]['name'] == 'demo.pdf'
@@ -334,17 +343,43 @@ def test_demo_runs_collect_preview_submit_and_postcheck(tmp_path, monkeypatch):
             assert database.execute('SELECT COUNT(*) FROM submissions').fetchone()[0] == 0
         submitted = deliver_cli(tmp_path, invoke, str(task['task_id']), str(opinion) ,confirm_write=True)
         assert submitted['status'] == 'submitted'
+        assert (copy / 'material.json').is_file()
+        assert invoke('cleanup', '--finished-runtime')['status'] == 'deferred'
         assert invoke('postcheck', '--task-id', str(task['task_id']))['status'] == 'submitted'
+        retained = {}
         for queued in started['tasks'][1:]:
             workflow = queued['workflow_key']
             following = review_cli(tmp_path, invoke, str(queued['id']), workflow + '-reviewer', workflow)
             assert following['workflow_key'] == workflow
+            duplicate = Path(invoke(*copy_args(following))['directory'])
+            if not retained:
+                protected = duplicate / 'material.json'
+                protected.write_text('synthetic different bytes')
+                retained['frozen_bytes_differ'] = protected
+            else:
+                unregistered = duplicate.parent / 'unregistered'
+                unregistered.mkdir()
+                sentinel = unregistered / 'material.json'
+                sentinel.write_bytes((duplicate / 'material.json').read_bytes())
+                retained['copy_not_registered'] = unregistered
             assert deliver_cli(tmp_path, invoke, str(following['task_id']), str(opinion) ,confirm_write=True)['status'] == 'submitted'
         assert review_cli(tmp_path, invoke, '3', 'third', 'general_expense')['status'] == 'done'
-        process.stdin.write('{"operation":"finish"}\n')
-        process.stdin.flush()
+        finished = invoke('finish', '--run-id', started['run_id'], '--require-drained')
         process.wait(timeout=10)
         assert process.returncode == 0, process.stderr.read()
+        assert finished['status'] == 'closed' and finished['cleanup']['status'] == 'partial'
+        assert not copy.exists()
+        assert {item['reason']: tmp_path / item['path'] for item in finished['cleanup']['copy_cleanup']['unprocessed_copies']} == retained
+        assert all(path.exists() for path in retained.values())
+        status = invoke('status', '--run-id', started['run_id'], '--view', 'batch')
+        assert status['owner']['reachable'] is False and status['cleanup'] == finished['cleanup']
+        show = invoke('show', '--task-id', str(task['task_id']), '--full')
+        assert show['reviews'][0]['opinion'] == opinion.read_text() and len(show['submissions']) == 1
+        assert json.loads(show['submissions'][0]['result_json'])['postcheck_done_hit']
+        preview = invoke('cleanup', '--finished-runtime')
+        assert preview['files'] == 0 and len(preview['unprocessed_copies']) == 2
+        retained['frozen_bytes_differ'].write_bytes(Path(retained['copy_not_registered'], 'material.json').read_bytes())
+        assert invoke('cleanup', '--finished-runtime', '--execute', code=1)['files'] == 0
     finally:
         if process.poll() is None:
             process.kill()

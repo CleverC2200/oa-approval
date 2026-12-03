@@ -6,7 +6,7 @@ import re
 import sqlite3
 import stat
 
-from apps.oa.approvals import receipts, retention
+from apps.oa.approvals import material_copies, retention
 from apps.oa.approvals.collection import cache as attachment_cache
 
 
@@ -18,8 +18,11 @@ LEGACY_COLLECTION_ERRORS = {
     'dealer_finance_source_read_failed',
 }
 BATCH_DIR = re.compile(r'hourly-check-[A-Za-z0-9-]+')
-TASK_COPY = re.compile(r'(?:preserve|frozen)-([1-9][0-9]*)')
-COPY_GROUPS = ('frozen-evidence', 'preserved', 'preserved-final', 'preserved-before-submit', 'preserved-initial')
+TASK_COPY = re.compile(r'(?:preserve|preserved|preserved-task|frozen)-([1-9][0-9]*)')
+RECOVERY_DIR = re.compile(r'recovery|repair|backlog|followup|resume', re.IGNORECASE)
+COPY_GROUPS = ('frozen-evidence', 'preserved', 'preserved-final', 'preserved-before-submit', 'preserved-initial',
+               'retained-frozen', 'retained-originals', 'retained-materials', 'preserved-materials')
+RESERVED_DIRECTORIES = {'materials', 'collection-errors', 'collection-states', 'review-errors', material_copies.DIRECTORY}
 
 
 def _file_record(path):
@@ -63,75 +66,37 @@ def _closed_run(store, batch):
     if not row:
         return None
     summary = json.loads(row['summary_json'])
-    ids = (summary.get('batch') or {}).get('task_ids') or ()
-    return (identity, set(ids)) if summary.get('hourly') or ids else None
+    batch_scope = summary.get('batch')
+    return identity, set(batch_scope['task_ids']) if batch_scope else None
 
 
-def _copy_roots(batch):
-    for name in COPY_GROUPS:
-        group = batch / name
-        if group.is_dir() and group.resolve() == group:
-            yield from ((int(path.name), path) for path in sorted(group.iterdir()) if path.name.isdecimal())
-    for path in sorted(batch.iterdir()):
-        match = TASK_COPY.fullmatch(path.name)
-        if match:
-            yield int(match[1]), path
-
-
-def _plans(store, root, history, batches):
-    db = store.connection
-    tasks = {row['id']: dict(row) for row in db.execute('SELECT * FROM tasks')}
+def _collection_plans(store, root, history):
+    tasks = {row['id']: dict(row) for row in store.connection.execute('SELECT * FROM tasks')}
     failures = {}
-    for row in db.execute("""SELECT t.id FROM tasks t JOIN runs r ON r.id=t.last_run_id
-            WHERE t.status='failed' AND r.status='closed'
+    for row in store.connection.execute("""SELECT t.id FROM tasks t JOIN runs r ON r.id=t.last_run_id
+            WHERE t.status='failed' AND r.status='closed' AND r.ended_at IS NOT NULL
             AND NOT EXISTS(SELECT 1 FROM submissions s WHERE s.task_id=t.id)
             AND NOT EXISTS(SELECT 1 FROM reviews v WHERE v.task_id=t.id)
             AND NOT EXISTS(SELECT 1 FROM review_assessments a WHERE a.task_id=t.id)"""):
         task = tasks[row['id']]
         if _collection_failure(root, task, history):
             failures[task['id']] = task
-    submitted = {}
-    if history:
-        for result in db.execute("""SELECT s.*,t.workflow_key FROM submissions s JOIN tasks t ON t.id=s.task_id
-                WHERE t.status='submitted' AND COALESCE(t.error,'')='' AND s.id=
-                (SELECT MAX(x.id) FROM submissions x WHERE x.task_id=t.id)"""):
-            receipt = receipts.assess_submission(result, workflow_key=result['workflow_key'])
-            if receipt.verified:
-                submitted[result['task_id']] = result['run_id']
     eligible = {}
     for task_id, task in failures.items():
         candidates = (root / 'materials' / str(task_id), root / 'collection-states' / str(task_id))
         eligible[task_id] = [path for path in candidates if path.exists() or path.is_symlink()]
-    copies = {}
-    for batch in batches:
-        if not BATCH_DIR.fullmatch(batch.name) or batch.resolve() != batch or not batch.is_dir():
-            continue
-        closed = _closed_run(store, batch)
-        if closed is None:
-            continue
-        run_id, scoped = closed
-        for task_id, path in _copy_roots(batch):
-            if (not scoped or task_id in scoped) and (
-                    submitted.get(task_id) == run_id or
-                    task_id in failures and failures[task_id]['last_run_id'] == run_id):
-                copies.setdefault(batch, []).append((task_id, path))
     protected = set()
-    if any(eligible.values()) or copies:
-        protected.update(Path(row['path']).resolve() for row in db.execute(
-            "SELECT task_id,path FROM attachments WHERE path IS NOT NULL AND path!=''")
-            if row['task_id'] not in failures and row['task_id'] not in submitted and Path(row['path']).is_absolute())
+    if any(eligible.values()):
         for task_id, task in tasks.items():
-            if task_id not in failures and task_id not in submitted and (
-                    task.get('material_file') or task.get('frozen_json') or task.get('material_json') or
-                    task.get('recognition_json') or task['status'] in {'prepared', 'reviewing', 'reviewed', 'unknown'}):
+            if task_id not in failures:
                 protected.update(path.resolve() for path in retention.task_paths(store, task))
-    return failures, eligible, copies, protected
+    return failures, eligible, protected
 
 
 def _remove(root, path, protected, execute):
     if not path.is_relative_to(root) or path.resolve() != path or not path.is_dir():
         return None
-    if any(p.is_relative_to(path) for p in protected):
+    if any(p.is_relative_to(path) or path.is_relative_to(p) for p in protected):
         return None
     files = []
     directories = [path]
@@ -173,47 +138,71 @@ def _reset_collection(store, root, task):
         WHERE id=?""", (task_id,))
 
 
-def cleanup(store, *, execute=False, history=False, batch=None):
+def _legacy_batches(root):
+    return [path for path in sorted(root.iterdir()) if path.name not in RESERVED_DIRECTORIES
+            and path.is_dir() and path.resolve() == path
+            and (BATCH_DIR.fullmatch(path.name) or RECOVERY_DIR.search(path.name)
+                 or (path / 'finish.json').is_file())]
+
+
+def cleanup(store, *, execute=False, history=False, batch=None, run_id=None, only_copies=False):
     root = store.path.parent.resolve()
     db = store.connection
     result = {'status': 'completed' if execute else 'preview', 'collection_tasks': [], 'batch_copies': [],
-              'blocked': [], 'files': 0, 'allocated_bytes': 0}
+              'blocked': [], 'unprocessed_copies': [], 'files': 0, 'allocated_bytes': 0}
     with db:
         db.execute('BEGIN IMMEDIATE' if execute else 'BEGIN')
         if (db.execute("SELECT 1 FROM runs WHERE ended_at IS NULL AND status IN ('running','blocked') LIMIT 1").fetchone()
-                or db.execute("SELECT 1 FROM submissions WHERE status IN ('started','unknown') LIMIT 1").fetchone()
-                or db.execute("SELECT 1 FROM tasks WHERE status='unknown' LIMIT 1").fetchone()):
-            return {**result, 'status': 'deferred', 'reason': 'approval_not_closed_or_write_unresolved'}
-        batches = sorted(root.glob('hourly-check-*')) if history else []
-        identity = None
+                or store.unresolved_writes()):
+            reason = 'approval_not_closed_or_write_unresolved'
+            if run_id is not None:
+                for path, _ in material_copies.registered_entries(store, root, run_id):
+                    material_copies.report_unprocessed(root, result, path, reason)
+            return {**result, 'status': 'deferred', 'reason': reason}
+        batches = _legacy_batches(root) if history and batch is None else []
         if batch is not None:
-            if batch.parent != root or batch.resolve() != batch or not BATCH_DIR.fullmatch(batch.name):
-                raise ValueError('invalid_hourly_batch_directory')
-            closed = _closed_run(store, batch)
-            if closed is None:
-                return {**result, 'status': 'deferred', 'reason': 'batch_close_unverified'}
-            identity, _ = closed
+            if (batch.parent != root or batch.resolve() != batch or not batch.is_dir()
+                    or batch.name in RESERVED_DIRECTORIES):
+                raise ValueError('invalid_batch_directory')
             batches = [batch]
-        failures, eligible, copies, protected = _plans(store, root, history, batches)
-        for task_id, paths in eligible.items():
-            if identity is not None and failures[task_id]['last_run_id'] != identity:
-                continue
-            if not paths and failures[task_id].get('collection_restart') != 'purge':
-                continue
-            complete = True
-            for path in paths:
-                removed = _attempt(root, path, protected, execute, result)
-                complete = removed and complete
-            if complete:
-                if execute:
-                    _reset_collection(store, root, failures[task_id])
-                result['collection_tasks'].append(task_id)
-        for batch, entries in copies.items():
-            for task_id, path in entries:
-                if _attempt(root, path, protected, execute, result):
-                    result['batch_copies'].append({'batch': batch.name, 'task_id': task_id, 'path': str(path.relative_to(root))})
-    if result['blocked'] and execute:
-        result['status'] = 'partial'
+        def scan_error(error):
+            material_copies.report_unprocessed(root, result, Path(error.filename), 'copy_scan_failed')
+
+        legacy = [(directory, _closed_run(store, directory), list(material_copies.legacy_candidates(
+            directory, COPY_GROUPS, TASK_COPY, scan_error))) for directory in batches]
+        if batch is not None:
+            _, closed, candidates = legacy[0]
+            if closed is None:
+                for path, _ in candidates:
+                    material_copies.report_unprocessed(root, result, path, 'batch_close_unverified')
+                return {**result, 'status': 'deferred', 'reason': 'batch_close_unverified'}
+        if batch is None and not only_copies:
+            failures, eligible, protected = _collection_plans(store, root, history)
+            for task_id, paths in eligible.items():
+                if run_id is not None and failures[task_id]['last_run_id'] != run_id:
+                    continue
+                if not paths and failures[task_id].get('collection_restart') != 'purge':
+                    continue
+                complete = True
+                for path in paths:
+                    removed = _attempt(root, path, protected, execute, result)
+                    complete = removed and complete
+                if complete:
+                    if execute:
+                        _reset_collection(store, root, failures[task_id])
+                    result['collection_tasks'].append(task_id)
+        registered = list(material_copies.registered_entries(store, root, run_id)) if batch is None else []
+        if registered or any(candidates for _, _, candidates in legacy):
+            submissions = material_copies.verified_submissions(store)
+            protected = material_copies.protected_paths(store)
+            material_copies.cleanup_registered(store, root, registered, submissions, protected, execute, result)
+            for directory, closed, candidates in legacy:
+                material_copies.cleanup_legacy(root, directory, closed, submissions, protected, execute, result, candidates)
+    if result['blocked'] or result['unprocessed_copies']:
+        if execute:
+            result['status'] = 'partial'
+    elif not (result['collection_tasks'] or result['batch_copies']):
+        result['status'] = 'no_candidates'
     return result
 
 

@@ -7,7 +7,7 @@ from unittest.mock import patch
 
 import pytest
 
-from apps.oa.approvals import cli, receipts, retention
+from apps.oa.approvals import cli, material_copies, receipts, retention
 from tests.approvals.test_operations import service
 
 
@@ -273,8 +273,18 @@ def test_successful_retry_cleans_previous_failed_attempt_and_keeps_receipt(tmp_p
     app.collector = collect
     retry_run = app.pending(request_ids=['101'])['run_id']
     retried = collect_for_review(app, retry_run, agent_id='agent-b', expected_task_id=1, agent_workflow_key='travel_expense')
-    assert deliver_and_submit(app, 1, opinion='合成意见', confirm_write=True, review_assessment=completed_review(app, 1))['status'] == 'submitted'
+    assessment = completed_review(app, 1) | {
+        'status': 'business_pending', 'reason': 'Synthetic unresolved value', 'rule_basis': 'Synthetic review rule',
+    }
+    copied = material_copies.copy(app.store, retry_run, 1, assessment['material_sha256'])
+    assert deliver_and_submit(app, 1, opinion='合成意见', confirm_write=True, review_assessment=assessment)['status'] == 'submitted'
+    copy = Path(copied['directory'])
+    assert copy.is_dir()
+    assert app.close(retry_run)['cleanup']['copy_cleanup']['files'] == copied['files']
+    assert not copy.exists()
     assert len(api.posts) == 1
+    assert app.inspect(1)['review_assessments'][0]['assessment'] == {
+        key: assessment[key] for key in ('status', 'reason', 'rule_basis')}
     assert retention.cleanup(app.store, execute=True)['files'] == 0
     assert not original.exists() and not receipt.exists()
     assert not Path(retried['material_file']).exists()
@@ -365,3 +375,17 @@ def test_closed_stopped_collection_reports_and_allows_later_sweep(tmp_path):
     app.pending(request_ids=['103'])
     assert not Path(collected_task['material_file']).exists()
     assert partial.read_text() == 'Synthetic partial download'
+
+
+def test_expiry_keeps_closed_round_with_protected_copy(tmp_path):
+    app, _ = service(tmp_path)
+    first = collected(app)
+    run_id = first['run_id']
+    copy = Path(material_copies.copy(app.store, run_id, 1, first['material_sha256'])['directory'])
+    app.fail(run_id, 1, 'synthetic_failed_review')
+    app.close(run_id)
+    retried = app.pending(request_ids=['101'], retry_failed=True)
+    assert retried['run_id'] != run_id and retried['tasks'][0]['id'] == 1
+    cutoff = datetime.now(timezone.utc) + timedelta(days=1)
+    assert app.store.expire_history(cutoff) == 0
+    assert app.store.run(run_id)['status'] == 'closed' and copy.is_dir()

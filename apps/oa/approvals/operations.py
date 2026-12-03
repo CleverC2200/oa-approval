@@ -147,7 +147,7 @@ class Approval:
                 continue
             item["workflow_key"] = key
             rows.append(item)
-        batch_materials.cleanup(self.store, execute=True)
+        finished_runtime = batch_materials.cleanup(self.store, execute=True)
         run = self.store.start_run(rows,batch_size=batch_size, continue_from=continue_from, retry_failed=retry_failed,
                                   retry_reviewed=retry_reviewed,
                                   recovery_request_ids=recovery_request_ids,
@@ -159,6 +159,8 @@ class Approval:
         result = {"run_id":run,"tasks":self.store.tasks(run)}
         if cleanup["status"] != "completed":
             result["cleanup"] = cleanup
+        if finished_runtime['unprocessed_copies']:
+            result['copy_cleanup'] = finished_runtime
         if batch_size is not None:
             result["batch"] = json.loads(self.store.run(run)["summary_json"])["batch"]
         return result
@@ -563,9 +565,17 @@ class Approval:
     def close(self, run_id, *, handoff=False, stop=None):
         result = self.store.close(run_id, handoff=handoff, stop=stop)
         cleanup = retention.cleanup(self.store, execute=True, closed_run_id=run_id)
-        collections = batch_materials.cleanup(self.store, execute=True)
-        if collections['collection_tasks'] or collections['blocked']:
-            cleanup['collection_cleanup'] = collections
+        return {**result, 'cleanup': self.cleanup_finished_materials(run_id, cleanup)}
+
+    def cleanup_finished_materials(self, run_id, cleanup, *, only_copies=False):
+        finished_runtime = batch_materials.cleanup(self.store, execute=True, run_id=run_id, only_copies=only_copies)
+        if finished_runtime['collection_tasks'] or finished_runtime['blocked']:
+            cleanup['collection_cleanup'] = finished_runtime
+        if finished_runtime['batch_copies'] or finished_runtime['unprocessed_copies']:
+            cleanup['copy_cleanup'] = finished_runtime
+        if 'collection_cleanup' in cleanup or 'copy_cleanup' in cleanup:
+            if cleanup['status'] == 'completed' and finished_runtime['status'] in {'partial', 'deferred'}:
+                cleanup['status'] = finished_runtime['status']
             with self.store.connection:
                 self.store.record_cleanup(run_id, cleanup)
-        return {**result, 'cleanup': cleanup}
+        return cleanup

@@ -99,6 +99,10 @@ class Store:
                 review_id INTEGER NOT NULL REFERENCES reviews,
                 run_id TEXT NOT NULL REFERENCES runs, started_at TEXT NOT NULL,
                 completed_at TEXT, status TEXT NOT NULL, result_json TEXT NOT NULL DEFAULT '{}');
+            CREATE TABLE IF NOT EXISTS material_copies (
+                run_id TEXT NOT NULL REFERENCES runs, task_id INTEGER NOT NULL REFERENCES tasks,
+                material_sha256 TEXT NOT NULL, files_json TEXT NOT NULL,
+                PRIMARY KEY(run_id,task_id));
             CREATE TABLE IF NOT EXISTS review_assessments (
                 id INTEGER PRIMARY KEY, task_id INTEGER NOT NULL REFERENCES tasks,
                 run_id TEXT NOT NULL REFERENCES runs, material_sha256 TEXT NOT NULL,
@@ -775,5 +779,6 @@ class Store:
                     AND NOT EXISTS (SELECT 1 FROM tasks WHERE tasks.last_run_id=runs.id)
                     AND NOT EXISTS (SELECT 1 FROM reviews WHERE reviews.run_id=runs.id)
                     AND NOT EXISTS (SELECT 1 FROM review_assessments WHERE review_assessments.run_id=runs.id)
-                    AND NOT EXISTS (SELECT 1 FROM submissions WHERE submissions.run_id=runs.id)""", (latest['id'],timestamp))
+                    AND NOT EXISTS (SELECT 1 FROM submissions WHERE submissions.run_id=runs.id)
+                    AND NOT EXISTS (SELECT 1 FROM material_copies WHERE material_copies.run_id=runs.id)""", (latest['id'],timestamp))
         return len(expired)
