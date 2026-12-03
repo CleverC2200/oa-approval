@@ -63,6 +63,10 @@ def main(argv=None):
     collect.add_argument('--expected-task-id', type=int, required=True)
     collect.add_argument('--travel-read-exception-file', type=Path, help='本单独立授权的商旅受限读取记录')
     collect.add_argument('--attachment-read-exception-file', type=Path, help='本次独立授权跳过一份 TPM 附件的记录')
+    copy_materials = commands.add_parser('copy-materials', help='把本轮冻结材料复制到随审批回收的私有目录')
+    copy_materials.add_argument('--run-id', required=True)
+    copy_materials.add_argument('--task-id', type=int, required=True)
+    copy_materials.add_argument('--material-sha256', required=True)
     dispatch_review = commands.add_parser('dispatch-review', help='将完整待审材料派发给当前真实审核Agent')
     dispatch_review.add_argument('--expected-task-id', type=int, required=True)
     dispatch_review.add_argument('--agent-id', required=True)
@@ -221,6 +225,8 @@ def main(argv=None):
             request['stop'] = json.loads(args.stop_file.read_text()) if args.stop_file else None
         else:
             request['task_id'] = args.task_id
+        if args.operation == 'copy-materials':
+            request.update(run_id=args.run_id, material_sha256=args.material_sha256)
         if args.operation == 'deliver':
             request.update(agent_id=args.agent_id, material_file=args.material_file, material_sha256=args.material_sha256,
                            opinion=args.opinion_file.read_text() if args.opinion_file else None,

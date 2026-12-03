@@ -114,6 +114,8 @@ bash .codex/python.sh -m apps.oa.references import-tpm --help
 
 历史资料默认只读预览，使用 `bash .codex/python.sh -m apps.oa.approvals --root /absolute/runtime/root cleanup`，结果含逐单回执标识、候选路径和文件分配量。历史清理获授权且当前 owner 退出后才追加 `--execute`。此命令处理指定 root 的已核实单据。独立分析和范围外文件需要单独核对。数据库精简后可在维护窗口压缩 SQLite，日常处理会复用已释放页。账本到期检查只处理已经清理、超过 365 天且符合原有核验和时限条件的记录。
 
+关轮副本使用 [批次执行规则的 `copy-materials` 入口](.agents/skills/oa-finance-preaudit/references/batch-execution.md)，普通关轮和回查成功后的收尾按登记回收。历史批次或补跑目录使用 `cleanup --finished-runtime` 预览，可用 `--batch-directory` 限定证据目录。预览列出可回收副本、未处理路径与原因。历史实际清理沿用单独授权。
+
 附件缓存默认同 root，显式 `OA_FINANCE_PREAUDIT_CACHE_DB` 可共享或禁用。凭据保存在进程环境或工作树外的私有配置中。
 
 - [附件识别要求](docs/agents/attachment-recognition.md)

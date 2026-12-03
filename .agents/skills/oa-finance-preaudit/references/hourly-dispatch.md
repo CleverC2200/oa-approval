@@ -51,7 +51,7 @@
 
 先按[批次关闭分支](batch-execution.md#正常完成与关闭轮次)逐单验收并选择关闭命令。计划 ACTIVE、没有停止指令或未知提交时，执行一次 `finish --run-id <本轮ID> --require-drained --handoff`，保存关闭回执，等待原 owner 工具会话退出，再核对 `run.status=closed`、`owner.reachable=false` 及本批收尾验收。
 
-本轮证据目录保存 `finish.json` 和 owner 退出后读取的 `status-final.json`。逐单材料副本使用 `frozen-evidence/<任务ID>/` 或 `preserve-<任务ID>/`。关轮和 owner 退出核验通过后，使用 `approvals --root <固定运行目录> cleanup --finished-runtime --batch-directory <本轮证据目录绝对路径> --execute`。入口核对轮次身份，清理已办回执可核实的批次材料副本和纯采集失败的半成品，保留意见、提交与回查回执、故障记录、仍被引用的材料、预览和未知提交证据。清理未完成时记录状态与原因，下一轮沿原互斥和提交保护运行。
+本轮证据目录保存 `finish.json` 和 owner 退出后读取的 `status-final.json`。副本写入和自动回收沿用[批次规则](batch-execution.md)。每轮 owner 退出后，用 `approvals --root <固定运行目录> cleanup --finished-runtime --batch-directory <证据目录绝对路径>` 预览本轮证据目录中的额外材料写入。只有候选和未处理项都为空时返回 `no_candidates`。将 `unprocessed_copies` 的路径和原因写入私有收尾记录。历史实际清理须有本次授权。
 
 本批还有未领取单而提前结束时，按下表增加 `--stop-file <私有JSON绝对路径>`。本批所有余单都在 `source_pause.waiting_task_ids` 且本轮复查仍不可用时，直接用上方命令保存接续，入口使用已有的来源诊断。
 

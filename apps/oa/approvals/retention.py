@@ -56,7 +56,8 @@ def verified_tasks(store):
     tasks = []
     for row in store.connection.execute("""SELECT id,request_id,workflow_key,last_run_id,last_seen_at,error FROM tasks
             WHERE status='submitted' AND materials_cleanup_pending=0 AND failure_count=0
-            AND NOT EXISTS (SELECT 1 FROM submissions WHERE task_id=tasks.id AND status='failed')"""):
+            AND NOT EXISTS (SELECT 1 FROM submissions WHERE task_id=tasks.id AND status='failed')
+            AND NOT EXISTS (SELECT 1 FROM material_copies WHERE task_id=tasks.id)"""):
         task = dict(row)
         assessments = store.review_assessments(task['id'])
         if not assessments or any(item['assessment']['status'] != 'complete' for item in assessments):
