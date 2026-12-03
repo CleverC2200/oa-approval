@@ -196,6 +196,40 @@ def _bind_invoice_numbers(refs: List[dict], fids: List[str], details: List[dict]
     ]
 
 
+def _invoice_consumption(ext: object) -> dict:
+    if ext in (None, ""):
+        ext = {}
+    elif isinstance(ext, str):
+        try:
+            ext = json.loads(ext)
+        except (ValueError, RecursionError):
+            ext = None
+    if not isinstance(ext, dict):
+        return {"read_status": "unresolved", "summary": "", "items": []}
+
+    raw_summary = ext.get("content")
+    summary = _display_text(raw_summary) if isinstance(raw_summary, str) else ""
+    if summary in {"-", "—"}:
+        summary = ""
+    products = ext.get("products")
+    items = []
+    if isinstance(products, list):
+        for row, product in enumerate(products, 1):
+            raw_name = product.get("name") if isinstance(product, dict) else None
+            name = _display_text(raw_name) if isinstance(raw_name, str) else ""
+            if name and name not in {"-", "—"}:
+                items.append({"source_row": row, "name": name})
+    if items and len(items) == len(products):
+        status = "content_read"
+    elif items or summary:
+        status = "partial_read"
+    elif products not in (None, []) or (raw_summary is not None and not isinstance(raw_summary, str)):
+        status = "unresolved"
+    else:
+        status = "not_provided"
+    return {"read_status": status, "summary": summary, "items": items}
+
+
 def _invoice_evidence(ref: dict, detail: dict) -> dict:
     data = detail.get("data") or {}
     comm = data.get("comm_info") or {}
@@ -248,6 +282,7 @@ def _invoice_evidence(ref: dict, detail: dict) -> dict:
     return {
         **{key: value for key, value in ref.items() if key != "_linked_field_paths"},
         "read_status": "content_read", "fields": fields, "files": files,
+        "consumption": _invoice_consumption(data.get("ext")),
         "file_records_status": "present" if files else "not_provided",
         "body_read_status": "not_read", **diagnostics,
     }
