@@ -723,6 +723,8 @@ def _collect_case(
             descriptor["media_type"] = mimetypes.guess_type(path.name)[0] or (
                 "application/octet-stream"
             )
+            if diagnostics := item.get("download_diagnostics"):
+                descriptor["download_diagnostics"] = diagnostics
             normalized_item = dict(item)
             if volume_set := item.get("archive_volume_set"):
                 descriptor["archive_volume_set"] = {

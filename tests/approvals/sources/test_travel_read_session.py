@@ -735,3 +735,44 @@ def test_readonly_navigation_rejects_sso_error_before_waiting_for_source(message
     assert error.value.code == reason
     assert not error.value.retryable
     assert 'synthetic-private-trace' not in str(error.value)
+
+
+def test_travel_json_download_retries_same_bound_browser_resource(tmp_path, monkeypatch):
+    from zipfile import ZipFile
+    from apps.oa.approvals.collection.downloads import DownloadSources, download_resources
+
+    travel_policy = policy()
+    session = sessions.TravelReadSession(travel_policy)
+    resource = {"id": "travel_platform:123", "source": "travel_platform", "name": "fixture.ofd",
+                "downloadUrl": "https://trip.example.test/fcfile/fcc/opera/getFile/123/fixture.ofd"}
+    rules = Policy(travel_policy)
+    rules.files = session.files = frozenset({"123"})
+    session.transport = SimpleNamespace(policy=rules)
+    monkeypatch.setattr(session, "_verify_oa", lambda deadline: None)
+    monkeypatch.setattr(session, "_verify_trip", lambda: None)
+    monkeypatch.setattr(session, "_verify_delivery", lambda ids: None)
+    zipped = BytesIO()
+    with ZipFile(zipped, "w") as archive:
+        archive.writestr("Doc_0/Content.xml", "<Page><TextCode>synthetic invoice body</TextCode></Page>")
+    error = '{"succ_flag":"0","error_msg":"查询失败，请稍后重试"}'.encode()
+    requests = []
+
+    def evaluate(_script, options):
+        requests.append(options["url"])
+        body, kind = (error, "application/json") if len(requests) == 1 else (zipped.getvalue(), "application/octet-stream")
+        return {"status": 200, "type": kind, "request_id": "r1", "data": base64.b64encode(body).decode()}
+
+    session.page = SimpleNamespace(evaluate=evaluate)
+    transfer = DownloadTransfer(travel_policy, travel_session=session)
+    try:
+        result = download_resources(
+            [resource], sources=DownloadSources(transfer, None), dest_dir=tmp_path,
+            timeout_sec=5, allow_browser_download=True)
+    finally:
+        session.close()
+
+    assert requests == [resource["downloadUrl"]] * 2
+    assert result.disposition == "complete" and not result.errors
+    item, = result.items
+    assert item["download_diagnostics"][0]["reason"] == "attachment_source_query_failed"
+    assert len(list(tmp_path.rglob("*.ofd"))) == 1

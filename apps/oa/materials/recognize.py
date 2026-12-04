@@ -4,12 +4,14 @@ import base64
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
+from http.client import IncompleteRead
 from io import BytesIO
 import json
 import os
 from pathlib import Path
 import re
 import socket
+import ssl
 import stat
 import time
 from urllib.error import HTTPError, URLError
@@ -90,6 +92,32 @@ class _NoRedirect(HTTPRedirectHandler):
         raise ValueError('attachment_api_redirect_refused')
 
 
+class _RequestFailure(ValueError):
+    def __init__(self, code, reason, *, retry_delay=None, http_status=None):
+        super().__init__(code)
+        self.reason = reason
+        self.retry_delay = retry_delay
+        self.http_status = http_status
+
+
+def _transport_failure(error):
+    cause = error.reason if isinstance(error, URLError) else error
+    if isinstance(cause, ssl.SSLError):
+        reason = 'tls_error'
+    elif isinstance(cause, TimeoutError):
+        reason = 'timeout'
+    elif isinstance(cause, socket.gaierror):
+        reason = 'dns_temporary' if cause.errno == socket.EAI_AGAIN else 'dns_error'
+    elif isinstance(cause, ConnectionResetError):
+        reason = 'connection_reset'
+    elif isinstance(cause, (ConnectionError, IncompleteRead)):
+        reason = 'connection_interrupted'
+    else:
+        reason = 'transport_error'
+    retry_delay = 1 if reason in {'timeout', 'dns_temporary', 'connection_reset', 'connection_interrupted'} else None
+    return _RequestFailure('attachment_api_unavailable', reason, retry_delay=retry_delay)
+
+
 def _post(body: dict, *, key: str, timeout: float) -> dict:
     request = Request(ENDPOINT, json.dumps(body, ensure_ascii=False).encode(), headers={
         'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key,
@@ -99,11 +127,23 @@ def _post(body: dict, *, key: str, timeout: float) -> dict:
             raw = response.read(2 * 1024 * 1024 + 1)
             if len(raw) > 2 * 1024 * 1024:
                 raise ValueError('attachment_response_too_large')
+            if getattr(response, 'length', None):
+                raise IncompleteRead(raw)
             return json.loads(raw)
     except HTTPError as error:
-        raise ValueError(f'attachment_api_http_{error.code}') from None
-    except (URLError, socket.timeout, TimeoutError, OSError):
-        raise ValueError('attachment_api_unavailable') from None
+        status = error.code
+        retry_after = error.headers.get('Retry-After') if error.headers is not None else None
+        error.close()
+        delay = None
+        if status in {429, 500, 502, 503, 504}:
+            if retry_after is None:
+                delay = 1
+            elif retry_after.strip() in {'0', '1', '2', '3', '4', '5'}:
+                delay = int(retry_after)
+        raise _RequestFailure(f'attachment_api_http_{status}', 'rate_limited' if status == 429 else 'http_error',
+                              retry_delay=delay, http_status=status) from None
+    except (OSError, IncompleteRead) as error:
+        raise _transport_failure(error) from None
     except (UnicodeError, json.JSONDecodeError):
         raise ValueError('attachment_response_invalid') from None
 
@@ -604,6 +644,34 @@ class _RecognitionSession:
             question += f'\n阅读副本已顺时针旋转 {selection.rotate} 度；区域与分区坐标均属于旋转前原图，先裁剪再旋转。'
         return question
 
+    def _request_block(self, body, key, box):
+        for attempt in (1, 2):
+            self._check_budget()
+            timeout = min(self.options.timeout_seconds, self.deadline - self._monotonic())
+            if timeout <= 0:
+                raise ValueError('attachment_recognition_budget_exhausted')
+            try:
+                response = self._post(body, key=key, timeout=timeout)
+                if attempt == 2:
+                    self._check_budget()
+                return response
+            except _RequestFailure as error:
+                diagnostic = {'part_id': self._current['part_id'], 'attempt': attempt, 'reason': error.reason,
+                              'error_code': str(error)}
+                if box is not None:
+                    diagnostic['box'] = list(box)
+                if error.http_status is not None:
+                    diagnostic['http_status'] = error.http_status
+                self.report.setdefault('request_failures', []).append(diagnostic)
+                delay = error.retry_delay
+                if (attempt == 2 or delay is None or runtime_control.stop_requested()
+                        or self._monotonic() + delay >= self.deadline):
+                    raise
+                self._save()
+                time.sleep(delay)
+                if runtime_control.stop_requested():
+                    raise
+
     def _request_image(self, blocks, key: str) -> tuple[str, dict]:
         tiles = []
         usages = []
@@ -612,14 +680,12 @@ class _RecognitionSession:
             if box is not None:
                 self._current['image_tiles'] = tiles
                 self._current['failed_tile_box'] = list(box)
-            self._check_budget()
             body = {'model': MODEL, 'stream': False, 'max_tokens': 8192,
                     'thinking': {'type': 'disabled'},
                     'messages': [{'role': 'system', 'content': SYSTEM_PROMPT},
                                  {'role': 'user', 'content': [
                                      {'type': 'text', 'text': self._question(box)}, block]}]}
-            timeout = min(self.options.timeout_seconds, max(.1, self.deadline - self._monotonic()))
-            response = self._post(body, key=key, timeout=timeout)
+            response = self._request_block(body, key, box)
             diagnostic = _response_diagnostic(response)
             usages.append(diagnostic['usage'])
             try:

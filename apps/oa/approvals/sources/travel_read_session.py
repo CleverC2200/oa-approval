@@ -15,7 +15,7 @@ import urllib.parse
 import urllib.request
 
 from apps.oa.approvals.sources import auth, downloads
-from apps.oa.approvals.sources.download_errors import Downloaded, DownloadError, Failed
+from apps.oa.approvals.sources.download_errors import Downloaded, DownloadError, Failed, attachment_source_reply_error
 from apps.oa.approvals.sources.travel_browser import (
     _TravelReadDeadline,
     _wall_clock_timeout,
@@ -598,6 +598,8 @@ class TravelReadSession:
             self._verify_delivery([result["request_id"]])
             kind = str(result.get("type") or "").lower()
             body = base64.b64decode(result["data"], validate=True)
+            if result["status"] == 200 and (code := attachment_source_reply_error(body)):
+                raise ReadFailure(code)
             if (
                 result["status"] != 200
                 or not body

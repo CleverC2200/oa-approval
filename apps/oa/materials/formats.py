@@ -560,7 +560,7 @@ def _useful_ofd_text(text: str) -> bool:
 
 def _ofd_texts(path: Path) -> List[str]:
     if not zipfile.is_zipfile(path):
-        raise ValueError("OFD不是有效ZIP容器")
+        raise ValueError("ofd_invalid_container")
     texts: List[str] = []
     total_bytes = 0
     with zipfile.ZipFile(path) as archive:
@@ -569,21 +569,23 @@ def _ofd_texts(path: Path) -> List[str]:
             for item in archive.infolist()
             if not item.is_dir() and item.filename.lower().endswith("content.xml")
         ]
+        if not content_members and not any(item.filename.lower() == "ofd.xml" for item in archive.infolist()):
+            raise ValueError("ofd_invalid_container")
         xml_members = content_members or [
             item
             for item in archive.infolist()
             if not item.is_dir() and item.filename.lower().endswith(".xml")
         ]
         if len(xml_members) > MAX_OFD_XML_FILES:
-            raise ValueError("OFD内部XML文件数量超过读取上限")
+            raise ValueError("ofd_xml_count_exceeded")
         for member in xml_members:
             total_bytes += int(member.file_size or 0)
             if total_bytes > MAX_OFD_XML_BYTES:
-                raise ValueError("OFD内部XML超过读取上限")
+                raise ValueError("ofd_xml_bytes_exceeded")
             try:
                 root = ET.fromstring(archive.read(member))
             except Exception:
-                continue
+                raise ValueError("ofd_xml_member_unreadable") from None
             for element in root.iter():
                 if content_members and _xml_local_name(element.tag) != "TextCode":
                     continue
@@ -649,7 +651,7 @@ def _ofd_key_text_tail(texts: List[str], existing: List[str]) -> List[str]:
 def ofd_invoice_fact(path: Path) -> Dict[str, Any]:
     texts = _ofd_texts(path)
     if not texts:
-        raise ValueError("OFD未抽取到文本内容")
+        raise ValueError("ofd_text_not_found")
     invoice_id = ""
     for text in texts:
         labeled_number = re.fullmatch(r"发票号码\s*[:：]\s*([0-9]{20})", text)
