@@ -12,16 +12,19 @@ from tempfile import mkdtemp
 import time
 from typing import Any, Dict, List, Literal, Protocol, Tuple
 from urllib.parse import urlsplit
+from zipfile import BadZipFile
 
 from apps.oa.approvals.collection import cache as attachment_cache
 from apps.oa.approvals.sources import downloads as remote
 from apps.oa.approvals.sources import browser_session as rpa_session
 from apps.oa.approvals.sources.download_errors import (
+    ATTACHMENT_QUERY_FAILED_CODE,
     Downloaded,
     DownloadError,
     Failed,
     Unavailable,
     TransferOutcome,
+    attachment_source_reply_error,
 )
 from apps.oa.approvals.sources.originals import OriginalContext, valid_original_file
 from apps.oa.materials import archives, rar_volumes
@@ -135,11 +138,37 @@ def _resolve_stored_path(dest_dir: Path, raw_path: Any) -> Path:
     return path if path.is_absolute() else dest_dir / path
 
 
+def _attachment_payload_error(path: Path, name: str) -> str:
+    suffix = Path(name or path.name).suffix.lower()
+    if suffix not in {".json", ".txt", ".csv", ".tsv"}:
+        try:
+            with path.open("rb") as source:
+                head = source.read(4097)
+        except OSError:
+            return "attachment_download_unreadable"
+        if reason := attachment_source_reply_error(head):
+            return reason
+    if suffix == ".ofd":
+        from apps.oa.materials.formats import ofd_invoice_fact
+
+        try:
+            ofd_invoice_fact(path)
+        except (BadZipFile, OSError):
+            return "ofd_invalid_container"
+        except ValueError as error:
+            return str(error) if str(error) in {
+                "ofd_invalid_container", "ofd_text_not_found", "ofd_xml_count_exceeded", "ofd_xml_bytes_exceeded",
+                "ofd_xml_member_unreadable",
+            } else "ofd_invalid_container"
+    return ""
+
+
 def _manifest_entry_to_item(
     dest_dir: Path, resource: Dict[str, Any], entry: Dict[str, Any]
 ) -> Dict[str, Any] | None:
     path = _resolve_stored_path(dest_dir, entry.get("path"))
-    if not remote.valid_attachment_file(path):
+    name = resource_name(resource) or str(entry.get("name") or path.name)
+    if not remote.valid_attachment_file(path) or _attachment_payload_error(path, name):
         return None
     extracted_files = []
     for child in (
@@ -150,14 +179,15 @@ def _manifest_entry_to_item(
         if not isinstance(child, dict):
             continue
         child_path = _resolve_stored_path(dest_dir, child.get("path"))
-        if not remote.valid_attachment_file(child_path):
+        if not remote.valid_attachment_file(child_path) or _attachment_payload_error(
+                child_path, str(child.get("name") or child_path.name)):
             return None
         next_child = dict(child)
         next_child["path"] = str(child_path)
         extracted_files.append(next_child)
     item = {
         "resource_id": str(resource.get("id") or entry.get("resource_id") or ""),
-        "name": resource_name(resource) or str(entry.get("name") or path.name),
+        "name": name,
         "path": str(path),
         "reused": True,
     }
@@ -206,13 +236,11 @@ def _cache_scope(
 
 
 def _cached_attachment_entry(
-    dest_dir: Path,
     resource: Dict[str, Any],
     *,
     request_id: str,
     flow_key: str,
     legacy_resources: Dict[str, Any],
-    migrate_legacy: bool = True,
 ) -> Dict[str, Any] | None:
     key = resource_key(resource)
     cached_entry = attachment_cache.latest_attachment_file(request_id, flow_key, key)
@@ -221,18 +249,7 @@ def _cached_attachment_entry(
         if isinstance(legacy_resources.get(key), dict)
         else None
     )
-    if cached_entry:
-        return cached_entry
-    if legacy_entry:
-        if migrate_legacy:
-            attachment_cache.record_attachment_file(
-                request_id=request_id,
-                flow_key=flow_key,
-                resource_key=key,
-                entry_json=legacy_entry,
-            )
-        return legacy_entry
-    return None
+    return cached_entry or legacy_entry
 
 
 def _attachment_content_sha256(path: Path) -> str:
@@ -460,12 +477,10 @@ class _DownloadBatch:
         if not self.reuse_cache or rar_volumes.PART_NAME.fullmatch(resource_name(resource)):
             return None
         entry = _cached_attachment_entry(
-            self.dest_dir,
             resource,
             request_id=self.cache_request_id,
             flow_key=self.cache_flow_key,
             legacy_resources=self.legacy_resources,
-            migrate_legacy=self.original_context is None,
         )
         if entry and resource.get("_invoice_original"):
             path = _resolve_stored_path(self.dest_dir, entry.get("path"))
@@ -548,32 +563,61 @@ class _DownloadBatch:
             return None
         return (origin.scheme, origin.hostname, str(port), *scope)
 
+    def _check_download(self, resource, outcome):
+        if not isinstance(outcome, Downloaded):
+            return outcome
+        path = outcome.path
+        if not remote.valid_attachment_file(path):
+            code = remote._file_download_fail_code(path) or "attachment_download_failed"
+            return Failed(DownloadError(code, f"{resource_name(resource) or path.name}: 下载文件无效"))
+        if reason := _attachment_payload_error(path, resource_name(resource)):
+            code = "attachment_content_incomplete" if reason.startswith("ofd_") else reason
+            stage = "invoice_original_body_validation" if resource.get("_invoice_original") else "attachment_download"
+            return Failed(DownloadError(code, "附件下载返回无效正文", (
+                {"stage": stage, "file_ref": resource_key(resource), "reason": reason, "attempt": 1},)))
+        return outcome
+
+    def _browser(self, resource):
+        return self.sources.transfer.browser(resource, dest_dir=self._original_destination(), timeout_sec=self.timeout_sec)
+
+    def _download_failure(self, resource, error, *, attempt):
+        diagnostics = error.diagnostics or ({"reason": error.code},)
+        return tuple({"stage": "attachment_download", "file_ref": resource_key(resource),
+                      **entry, "attempt": attempt} for entry in diagnostics)
+
     def _materialize_one(self, resource, outcome):
         started = time.monotonic()
         if isinstance(outcome, _Cached):
             item = outcome.item
             path = Path(item['path'])
         else:
-            if isinstance(outcome, Unavailable):
-                outcome = self.sources.transfer.browser(
-                    resource, dest_dir=self._original_destination(), timeout_sec=self.timeout_sec
-                )
-                if resource.get("_invoice_original") and isinstance(outcome, Failed):
-                    outcome = Failed(_original_failure(outcome.error, started, resource=resource))
+            browser = isinstance(outcome, Unavailable)
+            outcome = self._check_download(resource, self._browser(resource) if browser else outcome)
+            previous = ()
+            if isinstance(outcome, Failed) and outcome.error.code == ATTACHMENT_QUERY_FAILED_CODE:
+                previous = self._download_failure(resource, outcome.error, attempt=1)
+                if runtime_control.stop_requested():
+                    return Failed(replace(_stop_error(), diagnostics=previous))
+                outcome = self._check_download(resource, self._browser(resource) if browser else self._direct(resource))
+                if isinstance(outcome, Unavailable):
+                    outcome = Failed(DownloadError("attachment_download_failed", "原下载通道重读不可用"))
+            if isinstance(outcome, Failed):
+                failure = (self._download_failure(resource, outcome.error, attempt=2)
+                           if previous else outcome.error.diagnostics)
+                error = replace(outcome.error, diagnostics=previous + failure)
+                if resource.get("_invoice_original"):
+                    stage = "invoice_original_download" if browser else "invoice_original_body_validation"
+                    error = _original_failure(error, started, resource=resource, stage=stage)
+                return Failed(error)
             if not isinstance(outcome, Downloaded):
                 return outcome
             path = outcome.path
-            if not remote.valid_attachment_file(path):
-                code = remote._file_download_fail_code(path) or "attachment_download_failed"
-                error = DownloadError(code, f"{resource_name(resource) or path.name}: 下载文件无效")
-                if resource.get("_invoice_original"):
-                    error = _original_failure(error, started, resource=resource, stage="invoice_original_body_validation")
-                return Failed(error)
             item = {
                 "resource_id": str(resource.get("id") or resource_key(resource)),
                 "name": resource_name(resource) or path.name,
                 "path": str(path),
                 "reused": False,
+                **({"download_diagnostics": list(previous)} if previous else {}),
             }
         started = time.monotonic()
         if not valid_original_file(resource, path):
@@ -601,14 +645,23 @@ class _DownloadBatch:
             archives.ArchiveAttachment(resource, item, self.dest_dir, self._volume_source(resource))
             for resource, item in self.cache_entries
         ])
-        if not failures:
-            return
         failed_ids = {failure.resource_id for failure in failures}
         attachments = {item['resource_id']: (resource, item) for resource, item in self.cache_entries}
         for failure in failures:
             resource, item = attachments[failure.resource_id]
             code = 'attachment_download_failed' if item['reused'] else 'attachment_archive_failed'
             self.errors[resource_key(resource)] = DownloadError(code, failure.message, (failure.diagnostic(),))
+        for resource, item in self.cache_entries:
+            if item['resource_id'] in failed_ids:
+                continue
+            errors = tuple({"stage": "attachment_archive_child", "reason": reason,
+                            "file_ref": resource_key(resource), "attachment_ref": str(child.get("resource_id") or "")}
+                           for child in item.get("extracted_files", [])
+                           if (reason := _attachment_payload_error(Path(child["path"]), str(child.get("name") or ""))))
+            if errors:
+                self.errors[resource_key(resource)] = DownloadError(
+                    "attachment_content_incomplete", "压缩包子件正文无效", errors)
+                failed_ids.add(item["resource_id"])
         self.cache_entries = [(resource, item) for resource, item in self.cache_entries
                               if item['resource_id'] not in failed_ids]
 

@@ -63,4 +63,6 @@ bash .codex/python.sh -m apps.oa.approvals --root "${OA_RUNTIME_ROOT:?}" deliver
 
 模型因输出长度上限截断时，入口在原预算内对该页或分区进行有界细分，丢弃截断正文，保留 `truncated_responses` 诊断及原图坐标。全部子分区读取完成才记为该页完成；达到细分边界、预算耗尽或任一子分区失败时仍报告失败，已完成分区保留在失败报告中。其他 API 错误不触发此细分。定向区域继续只代表该区域覆盖。
 
+超时、临时 DNS 错误、连接中断及可重试的 HTTP 错误在本次识别预算内重发失败的同一页或分区一次。证书、权限、选择校验和原件变化按实际错误结束。服务要求等待超过本次短暂重试窗口时保留失败回执。完整报告的 `request_failures` 记录请求定位、尝试次数、脱敏原因和可用的 HTTP 状态，`last_request_failure` 在 CLI 与进度摘要提供最后一次请求失败。失败后已完成的页面继续保留，定向报告恢复成功后仍只覆盖所选范围。
+
 财务图片按[证据规则](../../.agents/skills/oa-finance-preaudit/references/observation-contract.md)读取，其他流程按当前匹配规则决定是否直接观察原图。压缩阅读副本见[图片压缩](image-compression.md)。
