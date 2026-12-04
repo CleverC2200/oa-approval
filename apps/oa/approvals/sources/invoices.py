@@ -60,12 +60,17 @@ def _invoice_refs(
     fields: List[Dict[str, Any]],
     *,
     linked_detail_only: bool = False,
+    exempt_detail_paths: frozenset[str] = frozenset(),
 ) -> tuple[List[Dict[str, Any]], List[str], bool]:
     refs: List[Dict[str, Any]] = []
     invalid_invoice_numbers: List[str] = []
     has_misaligned_refs = False
     seen: dict[str, dict] = {}
-    for field in fields:
+    def exempt(field):
+        return field["path"].rsplit(".field[", 1)[0] in exempt_detail_paths
+
+    for field in sorted(fields, key=exempt) if exempt_detail_paths else fields:
+        optional = bool(exempt_detail_paths) and exempt(field)
         name = str(field.get("name") or "").strip()
         linked = (name == "关联发票"
                   and str(field.get("field_name") or "").strip() == "glfp"
@@ -79,17 +84,22 @@ def _invoice_refs(
             value and not re.fullmatch(r"[0-9]+(?:\s*[,，;；]\s*[0-9]+)*", value)
             for value in (raw_value, str(field.get("value") or "").strip())
         ):
-            has_misaligned_refs = True
+            has_misaligned_refs |= not optional
             continue
         data_ids = re.findall(r"\d+", raw_value)
         invoice_numbers = re.findall(r"\d+", str(field.get("value") or ""))
         if (data_ids or invoice_numbers) and len(data_ids) != len(invoice_numbers):
-            has_misaligned_refs = True
-            invalid_invoice_numbers.extend(invoice_numbers)
+            if not optional:
+                has_misaligned_refs = True
+                invalid_invoice_numbers.extend(invoice_numbers)
             continue
         group = (tuple(data_ids), tuple(invoice_numbers))
         for data_id in data_ids:
             path = str(field.get("path") or "")
+            if optional:
+                if data_id in seen and path:
+                    seen[data_id].setdefault("_optional_refs", []).append((path, linked, group))
+                continue
             if data_id in seen:
                 if path and path not in seen[data_id]["source_field_paths"]:
                     seen[data_id]["source_field_paths"].append(path)
@@ -187,6 +197,13 @@ def _bind_invoice_numbers(refs: List[dict], fids: List[str], details: List[dict]
     for ids, numbers in groups:
         if Counter(numbers_by_id[data_id] for data_id in ids) != Counter(numbers):
             raise ValueError("invoice_number_group_mismatch")
+    for ref in refs:
+        for path, linked, (ids, numbers) in ref.get("_optional_refs", ()):
+            if Counter(numbers_by_id.get(data_id) for data_id in ids) == Counter(numbers):
+                if path not in ref["source_field_paths"]:
+                    ref["source_field_paths"].append(path)
+                if linked and path not in ref["_linked_field_paths"]:
+                    ref["_linked_field_paths"].append(path)
     return [
         {"data_id": ref["data_id"], "source_field_paths": ref["source_field_paths"],
          "_linked_field_paths": ref["_linked_field_paths"],
@@ -295,11 +312,13 @@ def read_invoice_buyers(
     invoice_client: Any | None = None,
     linked_detail_only: bool = False,
     include_evidence: bool = False,
+    exempt_detail_paths: frozenset[str] = frozenset(),
 ) -> Dict[str, Any]:
     fields = evidence_packet.extract_fields(data)
     refs, invalid_invoice_numbers, has_misaligned_refs = _invoice_refs(
         fields,
         linked_detail_only=linked_detail_only,
+        exempt_detail_paths=exempt_detail_paths,
     )
     if has_misaligned_refs:
         return _failed_result(

@@ -645,7 +645,7 @@ def test_collector_closes_read_session_even_on_pre_discovery_failure(monkeypatch
     from apps.oa.approvals.collection.case import collect_case
 
     session = sessions.TravelReadSession(policy())
-    monkeypatch.setattr(sessions, "TravelReadSession", lambda _: session)
+    monkeypatch.setattr(sessions, "TravelReadSession", lambda _, **_options: session)
     api = SimpleNamespace(
         request_context=lambda *_: (_ for _ in ()).throw(
             RuntimeError("fixture_read_failed")

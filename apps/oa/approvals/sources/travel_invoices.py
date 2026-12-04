@@ -4,9 +4,60 @@ import json
 import re
 import time
 import urllib.parse
+from collections import Counter
 
 
 TRAIN_DETAIL_PATH = "/train/fcc/train/normal/detail"
+
+
+def _online_order_type(expense):
+    if str(expense.get("sjly")) != "2":
+        return None
+    return {"0600": "火车", "0300": "酒店"}.get(str(expense.get("cpbh")))
+
+
+def _oa_detail_refs(fields, expense_dbid):
+    return sorted({
+        str(field["path"]).rsplit(".field[", 1)[0]
+        for field in fields
+        if expense_dbid and field.get("field_name") == "slvid"
+        and str(field.get("raw_value") or field.get("value") or "") == expense_dbid
+        and ".field[" in str(field.get("path") or "")
+    })
+
+
+def exempt_orders(rows, fields):
+    expense_ids = Counter(str(row.get("id") or "") for row in rows)
+    detail_ids = Counter(str(row.get("dbid") or "") for row in rows)
+    oa_expense_fields = [field for field in fields if field.get("field_name") == "slvid"
+                         and str(field.get("table") or "").startswith("detail_")]
+    oa_detail_ids = Counter(field["path"].rsplit(".field[", 1)[0] for field in oa_expense_fields)
+    oa_expense_tables = {field["table"] for field in oa_expense_fields}
+    oa_expense_rows = {field["path"].rsplit(".field[", 1)[0] for field in fields
+                       if field.get("table") in oa_expense_tables}
+    facts, exempt_details = [], set()
+    for row in rows:
+        order_type = _online_order_type(row)
+        expense_id = str(row.get("id") or "")
+        order_no = str(row.get("ywdh") or "")
+        if not (order_type and expense_id and order_no and expense_ids[expense_id] == 1):
+            continue
+        detail_id = str(row.get("dbid") or "")
+        refs = _oa_detail_refs(oa_expense_fields, detail_id) if detail_ids[detail_id] == 1 else []
+        if len(refs) == 1 and oa_detail_ids[refs[0]] == 1:
+            exempt_details.update(refs)
+        facts.append({
+            "name": "胜意线上免票订单",
+            "subject_ref": "travel_expense:" + expense_id,
+            "value": json.dumps({
+                "订单类型": order_type, "订单编号": order_no, "OA明细位置": refs,
+                **{label: row[key] for key, label in (
+                    ("fysm", "费用说明"), ("xcrqs", "行程开始时间"), ("xcrqz", "行程结束时间"),
+                ) if row.get(key) not in (None, "")},
+            }, ensure_ascii=False),
+        })
+    all_exempt = 0 < len(exempt_details) == len(rows) and exempt_details == oa_expense_rows
+    return facts, frozenset(exempt_details), all_exempt
 
 
 def read_invoices(request, expenses, *, marker, origin, timeout_sec):
@@ -16,7 +67,7 @@ def read_invoices(request, expenses, *, marker, origin, timeout_sec):
     deadline = time.monotonic() + timeout_sec
     orders = {}
     for expense in expenses:
-        if (str(expense.get("cpbh")), str(expense.get("ddlx")), str(expense.get("sjly"))) != ("0600", "06001", "2"):
+        if _online_order_type(expense) != "火车" or str(expense.get("ddlx")) != "06001":
             continue
         record = {
             "order_no": str(expense.get("ywdh") or ""),
@@ -107,11 +158,7 @@ def project(records, fields):
     for record in records:
         if record.get("read_status") != "read":
             raise ValueError(record.get("reason") or "travel_order_invoice_read_failed")
-        owners = sorted({
-            str(field["path"]).rsplit(".field[", 1)[0]
-            for field in fields
-            if field.get("field_name") == "slvid" and str(field.get("raw_value") or field.get("value") or "") == record["expense_dbid"] and ".field[" in str(field.get("path") or "")
-        })
+        owners = _oa_detail_refs(fields, record["expense_dbid"])
         invoices = []
         for invoice in record["invoices"]:
             item = dict(invoice)

@@ -851,6 +851,27 @@ def test_travel_exception_identity_rejected_before_claim(tmp_path):
     app.store.connection.close()
 
 
+def test_travel_order_invoice_cli_requires_an_explicit_travel_task(tmp_path, monkeypatch):
+    from apps.oa.approvals import cli, owner
+
+    app = create_demo(tmp_path)
+    started = app.pending(workflows=['general_expense'])
+    task_id = started['tasks'][0]['id']
+    requests = []
+    monkeypatch.setattr(cli, 'send', lambda _, request: requests.append(request) or {'status': 'queued'})
+    args = ['--root', str(tmp_path), 'collect', '--expected-task-id', str(task_id)]
+    assert cli.main(args) == 0
+    assert 'include_travel_order_invoices' not in requests[-1]
+    assert cli.main([*args, '--include-travel-order-invoices']) == 0
+    assert requests[-1]['include_travel_order_invoices'] is True
+    with pytest.raises(ValueError, match='travel_order_invoices_require_travel_expense'):
+        owner.dispatch(app, started['run_id'], requests[-1])
+    with pytest.raises(ValueError, match='travel_order_invoice_selection_invalid'):
+        owner.dispatch(app, started['run_id'], {**requests[-1], 'include_travel_order_invoices': 'false'})
+    assert app.store.get_task(task_id)['status'] == 'queued'
+    app.store.connection.close()
+
+
 @pytest.mark.parametrize('unresolved_submission', [False, True])
 def test_orphaned_finish_accepts_explicit_stopped_collection_only_without_unresolved_submission(
         tmp_path, monkeypatch, capsys, unresolved_submission):

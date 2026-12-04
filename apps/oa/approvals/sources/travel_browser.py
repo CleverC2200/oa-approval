@@ -20,6 +20,7 @@ from apps.oa.approvals.sources.travel_evidence import (
     ATTACHMENT_ID_RE as TRIP_ATTACHMENT_ID_RE,
     CandidateObservation,
     attachment_id as _attachment_id_from_url,
+    expense_invoice_identity,
     merge_inventory as _merge_attachment_inventory,
     page_pending as _trip_page_pending,
     sso_rejection,
@@ -27,11 +28,9 @@ from apps.oa.approvals.sources.travel_evidence import (
 from apps.oa.runtime import slots as resource_slots
 
 TRIP_ATTACHMENT_PATH_MARKERS = ("/opera/getFile/", "/opera/share/open/")
-TRIP_ATTACHMENT_API_PATHS = {
-    "/fcecf/fcc/pcapi/COMM_B2G_LoadBxdBaseInfoDetails",
-    "/fcecf/fcc/pcapi/COMM_B2G_LoadBxmxList",
-}
+TRIP_BASE_API_PATH = "/fcecf/fcc/pcapi/COMM_B2G_LoadBxdBaseInfoDetails"
 TRIP_EXPENSE_API_PATH = "/fcecf/fcc/pcapi/COMM_B2G_LoadBxmxList"
+TRIP_ATTACHMENT_API_PATHS = {TRIP_BASE_API_PATH, TRIP_EXPENSE_API_PATH}
 DEFAULT_TRAVEL_BROWSER_CAPACITY = 2
 MAX_TRAVEL_BROWSER_CAPACITY = 8
 BROWSER_CLEANUP_SECONDS = 15
@@ -177,11 +176,31 @@ class _CandidateCapture:
         self.inventory = []
         self.hotel_orders = []
         self.expenses = None
+        self.report = None
+        self.attachment_list_sources = set()
+        self.expense_identity = None
+        self.expense_identity_conflict = False
         self.diagnostics = []
 
     def observe(self, response):
         self._capture_attachment_response(response)
         self._capture_hotel_order_response(response)
+
+    def bound_expenses(self, marker):
+        if self.expenses is None or self.expense_identity_conflict:
+            return (), False
+        rows = self.expenses
+        if self.report is not None:
+            report_marker, batch = self.report
+            if report_marker != marker:
+                return (), False
+            if batch:
+                row_ids = {row.get("id") for row in rows if isinstance(row.get("id"), str) and row["id"]}
+                verified = len(row_ids) == len(rows) and all(
+                    row.get("bxpch") == batch and row.get("bxdh") in (None, "", marker) for row in rows
+                )
+                return (tuple(rows), True) if verified else ((), False)
+        return (tuple(rows), False) if marker and all(row.get("bxdh") == marker for row in rows) else ((), False)
 
     def _trip_attachment_url(self, raw_url: str, *, base_url: str) -> str:
         value = str(raw_url or "").strip()
@@ -235,10 +254,11 @@ class _CandidateCapture:
 
     def _attachment_resources_from_api_payload(
         self, payload: Any
-    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
         inventory = []
         resources: List[Dict[str, Any]] = []
         seen_urls: set[str] = set()
+        attachment_list_seen = False
 
         def add_attachment(item: Any, path: str, owner: str) -> None:
             if not isinstance(item, dict):
@@ -307,6 +327,7 @@ class _CandidateCapture:
             )
 
         def walk(value: Any, path: str = "payload", owner: str = "main") -> None:
+            nonlocal attachment_list_seen
             if isinstance(value, dict):
                 owner = str(value.get("id") or owner)
                 for key, child in value.items():
@@ -315,6 +336,7 @@ class _CandidateCapture:
                     child_path = path + "." + str(key)
                     if str(key).lower() == "fjlist":
                         if isinstance(child, list):
+                            attachment_list_seen = True
                             for index, item in enumerate(child):
                                 add_attachment(item, f"{child_path}[{index}]", owner)
                         else:
@@ -332,7 +354,7 @@ class _CandidateCapture:
                     walk(child, f"{path}[{index}]", owner)
 
         walk(payload)
-        return (resources, inventory)
+        return resources, inventory, attachment_list_seen
 
     def _capture_attachment_response(self, response: Any) -> None:
         (resources, diagnostics, inventory) = (
@@ -344,6 +366,9 @@ class _CandidateCapture:
         trip_host = urllib.parse.urlparse(self.policy.travel_origin).hostname or ""
         if parsed.hostname != trip_host or parsed.path not in TRIP_ATTACHMENT_API_PATHS:
             return
+        self.attachment_list_sources.discard(parsed.path)
+        if parsed.path == TRIP_BASE_API_PATH:
+            self.report = None
         try:
             payload = response.json()
             if (
@@ -356,9 +381,15 @@ class _CandidateCapture:
                     {"stage": "attachment_inventory", "reason": "response_invalid"}
                 )
                 return
-            (discovered, observed) = self._attachment_resources_from_api_payload(
+            discovered, observed, attachment_list_seen = self._attachment_resources_from_api_payload(
                 payload
             )
+            if attachment_list_seen:
+                self.attachment_list_sources.add(parsed.path)
+            if parsed.path == TRIP_BASE_API_PATH and isinstance(payload["result"], dict):
+                main = payload["result"].get("bxdzb")
+                if isinstance(main, dict):
+                    self.report = (main.get("bxdh"), main.get("bxpch"))
             _merge_attachment_inventory(inventory, observed)
         except Exception as error:
             inventory.append(
@@ -395,8 +426,9 @@ class _CandidateCapture:
             rows = result.get("bxmxList") if isinstance(result, dict) else result
             if getattr(response, "status", 200) == 200 and payload.get("success") is True and isinstance(rows, list) and all(isinstance(row, dict) for row in rows):
                 self.expenses = rows
-            else:
-                self.expenses = None
+                identity = expense_invoice_identity(rows)
+                self.expense_identity_conflict |= self.expense_identity is not None and self.expense_identity != identity
+                self.expense_identity = identity
             if isinstance(payload, dict) and payload.get("success") is False:
                 diagnostics.append(
                     {
@@ -433,6 +465,7 @@ class _CandidateSession:
         headless,
         expected_resource_count,
         expected_marker="",
+        include_travel_order_invoices=False,
     ):
         (self.context, self.policy, self.url) = (context, policy, url)
         (self.deadline, self.budget) = (deadline, budget)
@@ -446,6 +479,7 @@ class _CandidateSession:
         self.stage = "navigation"
         self.hotel_details = []
         self.expected_marker = expected_marker
+        self.include_travel_order_invoices = include_travel_order_invoices
 
     def __enter__(self):
         return self
@@ -514,12 +548,19 @@ class _CandidateSession:
                      for index, detail in enumerate(self.hotel_details))
 
     def _observation(self, initial_text, snapshot):
-        invoices = travel_invoices.read_invoices(
-            self.context.request, self.capture.expenses,
-            marker=self.expected_marker,
-            origin=self.policy.travel_origin,
-            timeout_sec=max(0.1, self.deadline - time.monotonic()),
-        )
+        expense_rows, report_batch_bound = self.capture.bound_expenses(self.expected_marker)
+        invoices = []
+        if self.include_travel_order_invoices:
+            expenses = ([{**row, "bxdh": self.expected_marker} for row in expense_rows]
+                        if report_batch_bound else self.capture.expenses)
+            if self.capture.expense_identity_conflict:
+                expenses = None
+            invoices = travel_invoices.read_invoices(
+                self.context.request, expenses,
+                marker=self.expected_marker,
+                origin=self.policy.travel_origin,
+                timeout_sec=max(0.1, self.deadline - time.monotonic()),
+            )
         text = str(snapshot.get("text") or initial_text)
         if initial_text and initial_text not in text:
             text = f"{initial_text}\n{text}".strip()
@@ -559,6 +600,8 @@ class _CandidateSession:
             mode,
             tuple(({**item, "browser": mode} for item in self.capture.diagnostics)),
             order_invoices=tuple(invoices),
+            expense_rows=expense_rows,
+            native_inventory_verified=report_batch_bound and bool(self.capture.attachment_list_sources),
         )
 
     def _ephemeral_trip_cookie_header(self, cookies: List[Dict[str, Any]]) -> str:
@@ -674,9 +717,10 @@ class _CandidateSession:
                     else 0
                 )
                 if (
-                    expected_resource_count == 0
-                    and stable_empty_rounds >= 3
+                    stable_empty_rounds >= 3
                     and activated_roots
+                    and (expected_resource_count == 0 or (self.capture.attachment_list_sources
+                         and self.capture.bound_expenses(self.expected_marker)[1]))
                 ):
                     break
             remaining = deadline - time.monotonic()
@@ -709,6 +753,7 @@ class _BrowserAttempt:
         headless,
         expected_marker,
         expected_resource_count,
+        include_travel_order_invoices=False,
     ):
         (self.policy, self.urls) = (policy, urls)
         (self.timeout_sec, self.storage_state, self.headless) = (
@@ -721,6 +766,7 @@ class _BrowserAttempt:
             expected_resource_count,
         )
         self.results = []
+        self.include_travel_order_invoices = include_travel_order_invoices
 
     def read(self):
         try:
@@ -817,6 +863,7 @@ class _BrowserAttempt:
                 headless=self.headless,
                 expected_resource_count=self.expected_resource_count,
                 expected_marker=self.expected_marker,
+                include_travel_order_invoices=self.include_travel_order_invoices,
             ) as candidate:
                 try:
                     observation = candidate.read()
@@ -838,8 +885,9 @@ class _BrowserAttempt:
 
 
 class BrowserAdapter:
-    def __init__(self, policy: SourcePolicy):
+    def __init__(self, policy: SourcePolicy, *, include_travel_order_invoices=False):
         self.policy = policy
+        self.include_travel_order_invoices = include_travel_order_invoices
 
     def read_attempt(
         self,
@@ -865,6 +913,7 @@ class BrowserAdapter:
                     headless=headless,
                     expected_marker=expected_marker,
                     expected_resource_count=expected_resource_count,
+                    include_travel_order_invoices=self.include_travel_order_invoices,
                 ).read()
         except resource_slots.ResourceSlotTimeout as error:
             return [

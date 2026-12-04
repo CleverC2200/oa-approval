@@ -166,17 +166,22 @@ class Approval:
         return result
 
     def collect(self, run_id, *, expected_task_id=None, travel_read_exception=None,
-                attachment_read_exception=None):
+                attachment_read_exception=None, include_travel_order_invoices=False):
         from apps.oa.approvals import travel_exception
         from apps.oa.approvals.collection import invoice_originals
         from apps.oa.approvals.collection.case import CollectionFailure
 
         def authorize(task):
+            if type(include_travel_order_invoices) is not bool:
+                raise ValueError('travel_order_invoice_selection_invalid')
+            if include_travel_order_invoices and task['workflow_key'] != 'travel_expense':
+                raise ValueError('travel_order_invoices_require_travel_expense')
             return {
                 'travel_read_exception': travel_exception.for_task(task, travel_read_exception),
                 'attachment_read_exception': attachment_exception.validate(
                     attachment_read_exception, task['request_id'], task['workflow_key'])
                 if attachment_read_exception is not None else None,
+                'include_travel_order_invoices': True if include_travel_order_invoices else None,
             }
 
         decision = self.store.claim(run_id,expected_task_id=expected_task_id,

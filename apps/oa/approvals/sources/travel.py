@@ -32,7 +32,8 @@ def _flow_mark(fields: List[Dict[str, Any]]) -> str:
 
 class TravelSource:
     def __init__(
-        self, policy: SourcePolicy, *, transfer=None, browser=None, read_session=None
+        self, policy: SourcePolicy, *, transfer=None, browser=None, read_session=None,
+        include_travel_order_invoices=False,
     ):
         self.policy = policy
         self.read_session = read_session
@@ -40,7 +41,9 @@ class TravelSource:
             transfer if transfer is not None else attachments.DownloadTransfer(policy)
         )
         self.browser = (
-            browser if browser is not None else travel_browser.BrowserAdapter(policy)
+            browser if browser is not None else travel_browser.BrowserAdapter(
+                policy, include_travel_order_invoices=include_travel_order_invoices
+            )
         )
 
     def _trip_url(self, flow_mark: str) -> str:
