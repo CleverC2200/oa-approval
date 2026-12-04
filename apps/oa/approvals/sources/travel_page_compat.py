@@ -7,12 +7,15 @@ import re
 import time
 from playwright.sync_api import Frame
 
-from apps.oa.approvals.sources.travel_browser import _CandidateSession, _browser_roots
+from apps.oa.approvals.sources.travel_browser import (
+    TRIP_BASE_API_PATH as BASE_PATH,
+    TRIP_EXPENSE_API_PATH as EXP_PATH,
+    _CandidateSession,
+    _browser_roots,
+)
 from apps.oa.approvals.sources.travel_invoices import TRAIN_DETAIL_PATH
 from apps.oa.approvals.sources.travel_evidence import sso_rejection
 
-BASE_PATH = "/fcecf/fcc/pcapi/COMM_B2G_LoadBxdBaseInfoDetails"
-EXP_PATH = "/fcecf/fcc/pcapi/COMM_B2G_LoadBxmxList"
 SUMMARY_PATH = "/fcecf/fcc/pcapi/COMM_B2G_LoadBxdJefo"
 ORDER_PATHS = {
     TRAIN_DETAIL_PATH,
@@ -98,7 +101,7 @@ def source_data(payloads, marker):
     facts = []
     for index, row in enumerate(rows):
         rid = str(row.get("id") or "")
-        if not rid or rid in seen or row.get("bxpch") != main["bxpch"]:
+        if not rid or rid in seen or row.get("bxpch") != main["bxpch"] or row.get("bxdh") not in (None, "", marker):
             raise ReadFailure("travel_source_row_binding_mismatch")
         seen.add(rid)
         for key, label in [

@@ -131,6 +131,7 @@ def _authority_facts(
     config: dict[str, Any],
     workflow: dict[str, Any],
     invoice_evidence: dict | None = None,
+    invoice_exempt_details: frozenset[str] = frozenset(),
 ) -> list[dict[str, str]]:
     facts = []
     for item in (
@@ -161,6 +162,7 @@ def _authority_facts(
         workflow,
         linked_detail_only=(workflow_key == "tpm_small_marketing_fee"),
         include_evidence=invoice_evidence is not None,
+        exempt_detail_paths=invoice_exempt_details,
     )
     if str(invoice_result.get("read_status") or "") == "failed":
         raise CollectionFailure(
@@ -493,18 +495,19 @@ def collect_case(
     travel_read_exception: dict | None = None,
     attachment_read_exception: dict | None = None,
     invoice_title_reader=None,
+    include_travel_order_invoices: bool = False,
 ) -> dict[str, Any]:
     read_session = None
     if source_policy.travel_read.enabled:
         from apps.oa.approvals.sources.travel_read_session import TravelReadSession
-        read_session = TravelReadSession(source_policy)
+        read_session = TravelReadSession(source_policy, include_travel_order_invoices=include_travel_order_invoices)
     try:
         return _collect_case(request_id, oa_api=oa_api, source_policy=source_policy,
             configs=configs, allow_browser_download=allow_browser_download,
             attachment_root=attachment_root, prepared_root=prepared_root,
             attachment_timeout_sec=attachment_timeout_sec, read_session=read_session,
             travel_read_exception=travel_read_exception, attachment_read_exception=attachment_read_exception,
-            invoice_title_reader=invoice_title_reader)
+            invoice_title_reader=invoice_title_reader, include_travel_order_invoices=include_travel_order_invoices)
     finally:
         if read_session is not None:
             read_session.close()
@@ -524,6 +527,7 @@ def _collect_case(
     travel_read_exception: dict | None = None,
     attachment_read_exception: dict | None = None,
     invoice_title_reader=None,
+    include_travel_order_invoices: bool = False,
 ) -> dict[str, Any]:
     from apps.oa.approvals import attachment_exception, travel_exception
 
@@ -533,7 +537,8 @@ def _collect_case(
     transfer = download_sources.transfer
     if read_session is not None:
         transfer.travel_session = read_session
-    travel_source = travel_orders.TravelSource(source_policy, transfer=transfer, read_session=read_session)
+    travel_source = travel_orders.TravelSource(source_policy, transfer=transfer, read_session=read_session,
+                                              include_travel_order_invoices=include_travel_order_invoices)
     workflow, raw_resources = oa_api.request_context(str(request_id))
     input_file = None
     if attachment_root is not None:
@@ -566,13 +571,6 @@ def _collect_case(
         from apps.oa.approvals.sources import dealer_finance
         finance_evidence = dealer_finance.collect(oa_api, workflow, raw_resources, origins=source_policy.attachments)
     invoice_evidence: dict = {}
-    authority_facts = _authority_facts(
-        oa_api=oa_api,
-        config=config,
-        workflow=workflow,
-        invoice_evidence=invoice_evidence,
-    )
-
     form_resources = evidence_packet.logical_attachment_resources(
         workflow,
         raw_resources, origins=source_policy.attachments,
@@ -599,6 +597,13 @@ def _collect_case(
                           "declared_attachment_count": _declared_attachment_count(workflow),
                           "unread_scope": "商旅页面及附件发现未完成；表单中已知附件仍按正常流程读取。"}
         travel_evidence = TravelEvidence.empty()
+    authority_facts = _authority_facts(
+        oa_api=oa_api,
+        config=config,
+        workflow=workflow,
+        invoice_evidence=invoice_evidence,
+        invoice_exempt_details=travel_evidence.invoice_exempt_details,
+    )
     discovered_resources = list(travel_evidence.download_targets)
     travel_scan = travel_evidence.attachment_scan_record() or {}
     authority_facts.extend(travel_evidence.facts)
@@ -638,6 +643,7 @@ def _collect_case(
         coverage = travel_evidence.coverage(
             source_file_ids={_trip_content_id(item) for item in source_resources},
             source_resource_count=len(source_resources), declared_count=declared_attachment_count,
+            include_travel_order_invoices=include_travel_order_invoices,
         )
         if not coverage.complete and read_exception is None:
             raise CollectionFailure(
@@ -776,6 +782,7 @@ def _collect_case(
         for field in evidence_packet.extract_fields(workflow)
         if str(config.get("flow_key") or "") != _PACKAGING_FLOW
         and field["field_name"] == "fpfj"
+        and field["path"].rsplit(".field[", 1)[0] not in travel_evidence.invoice_exempt_details
         and re.search(r"\btoDocument\s*\(", field["attachment_html"])
         and not invoice_originals.field_body_read(field, invoice_evidence)
         and not any(
@@ -820,14 +827,17 @@ def _collect_case(
                 field["attachment_html"], field_code=field["field_name"])
             and field["read_status"] in {"empty", "unresolved"}
             for field in evidence_packet.extract_fields(workflow)
-            if ("附件" in field["name"] and field["name"] != "附件数量")
-            or field["field_name"] in {"glfp", "fpfj"}
-            or field["name"] == "发票号码"
+            if (("附件" in field["name"] and field["name"] != "附件数量")
+                or field["field_name"] in {"glfp", "fpfj"}
+                or field["name"] == "发票号码")
+            and not ((field["field_name"] in {"glfp", "fpfj"} or field["name"] == "发票号码")
+                     and field["path"].rsplit(".field[", 1)[0] in travel_evidence.invoice_exempt_details)
         )
     )
     if (config.get('flow_key') != 'dealer_closure'
             and not logical_resources and not warnings and not invoice_evidence.get("invoices")
-            and _declared_attachment_count(workflow) in {None, 0}
+            and (_declared_attachment_count(workflow) in {None, 0}
+                 or (travel_evidence.manual_attachment_scope_verified and not include_travel_order_invoices))
             and (travel_empty_placeholders if config.get("flow_key") == "travel_expense"
                  else all(field["read_status"] == "empty" for field in declared_fields
                     if ("附件" in field["name"] and field["name"] != "附件数量")
@@ -869,7 +879,10 @@ def _collect_case(
                 ]
 
     invoice_title_reference = None
-    if config.get('flow_key') in invoice_titles.WORKFLOWS:
+    title_exempt = (travel_evidence.all_expenses_invoice_exempt
+                    and not any(item["code"] == "invoice_document_reference_unresolved" for item in warnings)
+                    and not invoice_evidence.get("invoices"))
+    if config.get('flow_key') in invoice_titles.WORKFLOWS and not title_exempt:
         try:
             invoice_title_reference = (invoice_title_reader or invoice_titles.snapshot)()
         except invoice_titles.InvoiceTitleReadError as error:

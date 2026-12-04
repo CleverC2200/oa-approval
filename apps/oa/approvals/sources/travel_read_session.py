@@ -52,7 +52,8 @@ ACCEPTED_MOLI_SHA256 = frozenset(
 
 
 class TravelReadSession:
-    def __init__(self, policy):
+    def __init__(self, policy, *, include_travel_order_invoices=False):
+        self.include_travel_order_invoices = include_travel_order_invoices
         self.policy = policy
         self.stack = ExitStack()
         self.engine_stack = ExitStack()
@@ -342,6 +343,7 @@ class TravelReadSession:
             headless=True,
             expected_resource_count=expected,
             expected_marker=marker,
+            include_travel_order_invoices=self.include_travel_order_invoices,
         )
         try:
             observation = candidate.read()
@@ -351,10 +353,12 @@ class TravelReadSession:
         except (_TravelReadDeadline, Exception):
             self.attempts.extend(candidate.hotel_diagnostics())
             raise
-        self.files = frozenset(str(r["id"]) for r in observation.download_targets) | frozenset(
+        invoice_files = frozenset(
             str(invoice["resource"]["id"])
             for record in observation.order_invoices for invoice in record["invoices"] if "resource" in invoice
         )
+        self.files = frozenset(str(r["id"]) for r in observation.download_targets) | invoice_files
+        self.transport.policy.files |= invoice_files
         self.attempts.append(
             {
                 "stage": "engine",

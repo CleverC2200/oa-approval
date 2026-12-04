@@ -145,7 +145,8 @@ def dispatch(approval, run_id, request):
     operation = request['operation']
     if operation == 'collect':
         return approval.collect(run_id, expected_task_id=request.get('expected_task_id'),
-                                **{name: request[name] for name in ('travel_read_exception', 'attachment_read_exception')
+                                **{name: request[name] for name in ('travel_read_exception', 'attachment_read_exception',
+                                                                   'include_travel_order_invoices')
                                    if name in request})
     if operation == 'copy-materials':
         from apps.oa.approvals import material_copies
