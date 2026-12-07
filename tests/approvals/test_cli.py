@@ -162,15 +162,15 @@ def test_pending_summary_keeps_stdin_collect_and_default_preview(tmp_path, pendi
 
     monkeypatch.setattr(sys, 'stdin', review_input(tmp_path, [
         {'operation': 'collect_for_review', 'agent_id': 'expense-reviewer', 'expected_task_id': 1,
-         'agent_workflow_key': 'business_entertainment'},
+         'agent_workflow_key': 'general_expense'},
         {'operation': 'deliver_and_submit', 'task_id': 1, 'opinion': '合成离线演示意见。', 'writer_operation': operation},
         {'operation': 'finish'}]))
-    assert cli.main(['--root', str(tmp_path), 'pending', '--demo', '--workflow', 'business_entertainment']) == 0
+    assert cli.main(['--root', str(tmp_path), 'pending', '--demo', '--workflow', 'general_expense']) == 0
     started, collected, dispatched, saved, preview = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert dispatched['status'] == 'reviewing' and saved['status'] == 'reviewed'
     assert started['total'] == started['shown'] == 1
     assert started['truncated'] is False
-    assert collected['request_id'] == '90002'
+    assert collected['request_id'] == '90003'
     assert preview['status'] == 'preview'
     assert preview.get('delivery', {}).get('action') == ('submit' if finance_policy else None)
     with sqlite3.connect(tmp_path / 'approval.sqlite3') as database:

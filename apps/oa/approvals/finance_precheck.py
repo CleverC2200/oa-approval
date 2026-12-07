@@ -6,7 +6,7 @@ import re
 from apps.oa.runtime.environment import stable_env_file
 
 
-WORKFLOWS = frozenset({'business_entertainment', 'business_support_fee', 'small_marketing_fee', 'general_expense'})
+WORKFLOWS = frozenset({'business_support_fee', 'small_marketing_fee', 'general_expense'})
 FINANCE_NODE_NAMES = frozenset({'财务审核', '财务收单', '分支总账/结算会计审批'})
 
 

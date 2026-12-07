@@ -101,20 +101,20 @@ def test_approval_default_prediction_uses_its_source_policy(native, finance_rule
     from apps.oa.approvals.demo import create_demo
 
     native.env['OA_BASE_URL'] = 'https://unused.example.test'
-    native.request_details['payload']['data']['requestId'] = '90002'
+    native.request_details['payload']['data']['requestId'] = '90003'
     native.replies.append(result())
     app = create_demo(tmp_path)
     app.predictor = None
     app.source_policy = POLICY
     try:
-        run_id = app.pending(workflows=['business_entertainment'])['run_id']
+        run_id = app.pending(workflows=['general_expense'])['run_id']
         task = collect_for_review(app, run_id, agent_id='reviewer', expected_task_id=1,
-                                  agent_workflow_key='business_entertainment')
+                                  agent_workflow_key='general_expense')
         preview = deliver_and_submit(app, task['task_id'], opinion='合成预览')
         assert preview['status'] == 'preview'
         assert native.authentications == [POLICY.attachments.oa_origin]
         assert all(url.startswith(POLICY.attachments.oa_origin + '/') for url in native.urls)
-        assert native.requests[2][1] == {'requestid': ['90002'], 'resetForecast': ['1']}
+        assert native.requests[2][1] == {'requestid': ['90003'], 'resetForecast': ['1']}
         assert app.api.handled == [] and app.inspect(task['task_id'])['submissions'] == []
     finally:
         app.store.connection.close()
