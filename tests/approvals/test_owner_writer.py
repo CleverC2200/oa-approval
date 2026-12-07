@@ -73,6 +73,7 @@ def collect(request_id, **options):
     return original_collect(request_id, **options)
 
 if OPERATION == 'preview':
+    demo.CONFIGS.sort(key=lambda config: config['flow_key'] != 'general_expense')
     finance_precheck.load_policy = lambda: {'synthetic': True}
     demo.DemoApi.predict = predict
 if OPERATION == 'postcheck':
@@ -95,7 +96,7 @@ if __name__ == '__main__':
                                         text=True, timeout=5)
                 return json.loads(result.stdout)
 
-            first_workflow = 'business_entertainment' if operation == 'preview' else 'travel_expense'
+            first_workflow = 'general_expense' if operation == 'preview' else 'travel_expense'
             first = review_cli(tmp_path, invoke, '1', 'first', first_workflow)
             assert first['status'] == 'reviewing'
             assert deliver(tmp_path, invoke, 1)['status'] == 'reviewed'
@@ -266,7 +267,7 @@ def test_preview_and_postcheck_leave_owner_responsive(delayed_writer, tmp_path):
     operation = status['owner']['writer']['operation']
     assert status['owner']['reachable'] is True
     if operation == 'preview':
-        assert review_cli(tmp_path, invoke, '2', 'second', 'general_expense')['status'] == 'reviewing'
+        assert review_cli(tmp_path, invoke, '2', 'second', 'business_entertainment')['status'] == 'reviewing'
         assert deliver(tmp_path, invoke, 2)['status'] == 'reviewed'
     else:
         assert invoke('collect', '--expected-task-id', '2')['status'] == 'blocked'

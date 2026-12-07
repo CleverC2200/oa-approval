@@ -20,7 +20,7 @@ def finance_case(tmp_path, monkeypatch):
     return app, api, value
 
 
-def task(app, workflow_key='business_entertainment'):
+def task(app, workflow_key='general_expense'):
     app.api.rows[0]['workflow_key'] = workflow_key
     collector = app.collector
     def collect(*args, **kwargs):
@@ -31,8 +31,7 @@ def task(app, workflow_key='business_entertainment'):
         expected_task_id=1, agent_workflow_key=workflow_key)['task_id']
 
 
-@pytest.mark.parametrize('workflow_key', ['business_entertainment', 'business_support_fee',
-                                        'general_expense', 'small_marketing_fee'])
+@pytest.mark.parametrize('workflow_key', ['business_support_fee', 'general_expense', 'small_marketing_fee'])
 def test_matching_case_previews_then_transfers_with_persisted_target_and_never_submits(tmp_path, monkeypatch, finance_case, workflow_key):
     app, api, delivery = finance_case
     task_id = task(app, workflow_key)
@@ -90,15 +89,18 @@ def test_blocked_or_changed_delivery_never_starts_a_write(tmp_path, monkeypatch,
     assert api.posts == []
 
 
-def test_excluded_travel_recovers_prior_unknown_transfer_without_resending(tmp_path, monkeypatch, finance_case):
-    app, api, delivery = finance_case
-    task_id = task(app, 'travel_expense')
+@pytest.mark.parametrize('workflow_key', ['travel_expense', 'business_entertainment'])
+def test_excluded_workflow_recovers_prior_unknown_transfer_without_resending(monkeypatch, finance_case, workflow_key):
+    app, api, _ = finance_case
+    task_id = task(app, workflow_key)
     monkeypatch.setattr(api, 'prepare_transfer', lambda req, plan: {**plan, 'operator_id': '7'}, raising=False)
-    def send(*args):
+    transfer_attempts = []
+    def send(request_id, *_args):
+        transfer_attempts.append(request_id)
         raise TimeoutError()
     monkeypatch.setattr(api, 'transfer_and_verify', send, raising=False)
     with monkeypatch.context() as before_exclusion:
-        before_exclusion.setattr(finance_precheck, 'WORKFLOWS', finance_precheck.WORKFLOWS | {'travel_expense'})
+        before_exclusion.setattr(finance_precheck, 'WORKFLOWS', finance_precheck.WORKFLOWS | {workflow_key})
         deliver_and_submit(app, task_id, opinion='合成审核意见')
         deliver_and_submit(app, task_id, opinion='另一份未发送意见')
         result = deliver_and_submit(app, task_id, opinion='合成审核意见', confirm_write=True, review_assessment=completed_review(app, task_id))
@@ -115,6 +117,7 @@ def test_excluded_travel_recovers_prior_unknown_transfer_without_resending(tmp_p
     recovered = app.postcheck(task_id)
     assert recovered['status'] == 'submitted'
     assert calls == ['readonly']
+    assert transfer_attempts == ['101']
     assert api.posts == []
 
 
@@ -126,7 +129,7 @@ def test_negative_match_retains_normal_submit(tmp_path, finance_case):
     assert api.posts == [('101', '合成审核意见')]
 
 
-@pytest.mark.parametrize('workflow_key', ['travel_expense', 'tpm_small_marketing_fee'])
+@pytest.mark.parametrize('workflow_key', ['travel_expense', 'business_entertainment', 'tpm_small_marketing_fee'])
 def test_excluded_workflow_previews_and_submits_without_finance_precheck(monkeypatch, finance_case, workflow_key):
     app, api, _ = finance_case
     task_id = task(app, workflow_key)
