@@ -246,7 +246,6 @@ def _cleanup(store, *, execute, task_id, history, cutoff):
             directories.append(checkpoints)
         diagnostics = root / 'collection-errors'
         candidates.update(diagnostics.glob(f'*/{task_id}.json'))
-        candidates.update(diagnostics.glob(f'*/{task_id}/*.json'))
 
         assessment = _assessment(store, submission)
         files = {}
