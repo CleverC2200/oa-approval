@@ -115,20 +115,22 @@
 
 ### 历史聊天保留与变化汇报
 
-业务关闭后核对本自动任务在固定项目、local 主机的聊天历史。用公开聊天工具核对精确 ID、最终轮次和归档状态，用批次回执核对执行结果及进程退出。保留当前聊天和仍有运行任务、待用户处理事项或退出状态不明的聊天。
+业务关闭后核对本自动任务在固定项目、local 主机的聊天历史。用公开聊天工具核对精确 ID、最终轮次和归档状态，用批次回执核对执行结果及进程退出。置顶、仍在执行、待用户处理或证据不足的历史聊天继续保留。
 
-- 成功轮次沿用 `execution.archive_eligible` 和原验收规则。没有执行快照的旧轮次沿用原验收方式，证据不足则保留。
+- 历史成功轮次只用与该聊天及批次绑定的 `status-final.json` 确认归档资格，同时核对聊天已结束。缺少绑定或关闭回执时保留。
 - 本次实际发生失败、部分失败、阻断或异常提前停止的定时任务聊天，按触发时间保留最近 3 轮。正常跳过、正常接续和仅转述历史隔离单的聊天不占异常名额。用户已归档的聊天保持归档。
 - 更早的异常轮次在确认聊天和该轮执行均已结束、失败或阻断事实及证据引用已保存后归档。该分支按异常事实核验，无需将旧轮改判为成功。归档只改变聊天可见性，意见、材料、提交记录、回查回执和隔离清单继续保留。
 
 首次接手和历史状态变化时分页建立 active 与 archived 清单。后续从检查点核对新增、状态变化和拟归档目标。若列表查不到已知 ID、活动轮次异常为空或分页失败，用 Python sqlite3 以 `mode=ro` 核对本机 `~/.codex/state_5.sqlite` 的 `threads`，只读取候选 ID、名称、工作目录、创建时间、置顶及归档标记。范围为 `thread_source='automation'`、`cwd='/Users/synear/Documents/定时任务'`、名称精确为 `OA财务预审小时调度`。名称为空时仅补入有该任务精确 ID 和对应批次证据的聊天。对补齐的 ID 用 `read_thread` 核对身份和当前终态，索引提供列表遗漏项的归档标记。可用同目录的 `thread_history_1.sqlite` 只读核对终态。有冲突或执行证据不足的候选保留并记录原因。缺少可信的覆盖范围时保持 `complete=false`。
 
-将已核聊天的 ID、分类原因、run_id 和证据引用记入固定 runtime 的 `history-retention.json`。按核对后的活动、已归档及保护名单生成输入 `{"complete":true,"rounds":[...]}`。每轮提供 `thread_id`、带时区的定时触发时间 `triggered_at`，以及布尔值 `abnormal`、`archived`、`finished`、`evidence_saved`、`needs_user`。仅在名单覆盖和异常排序可核实后设置 `complete=true`。终态冲突的候选以 `finished=false` 保留，置顶聊天以 `needs_user=true` 保护。
+将已核聊天的 ID、分类原因、run_id 和证据引用记入固定 runtime 的 `history-retention.json`。按核对后的活动、已归档及保护名单生成输入 `{"complete":true,"rounds":[...]}`。每轮提供 `thread_id`、带时区的定时触发时间 `triggered_at`，以及布尔值 `abnormal`、`archived`、`finished`、`evidence_saved`、`needs_user`。历史成功轮次经上文核实后加 `archive_eligible=true`，其余轮次省略此字段。仅在名单覆盖和异常排序可核实后设置 `complete=true`。终态冲突的候选以 `finished=false` 保留，置顶聊天以 `needs_user=true` 保护。
 
-运行 `bash .codex/python.sh -m apps.oa approvals anomaly-archive-plan --history-file <输入路径> --current-thread-id <当前聊天ID>`。计划只读。仅对 `archive_thread_ids` 中重新核对仍符合条件的目标逐个调用 `set_thread_archived`，并回查已归档。保留 `retained_thread_ids` 与 `protected_thread_ids`。
+运行 `bash .codex/python.sh -m apps.oa approvals chat-archive-plan --history-file <输入路径> --current-thread-id <当前聊天ID>`。计划只读。仅对 `archive_thread_ids` 中重新核对仍符合条件的目标逐个调用 `set_thread_archived`，并回查已归档。保留 `retained_thread_ids` 与 `protected_thread_ids`。
 
 每次归档前再次核对目标、保留名单、终态和置顶状态。用户在桌面菜单归档的结果优先于原保留名单。将确认由菜单归档的目标及依据记入 `manual_archived`，从 `retained` 移出。只有用户另行明确要求时才恢复指定聊天。工具拒绝时保留原状态并报告未验证。归档写入只用公开工具，运行证据继续保留。归档入口与操作者身份分别记录。
 
 历史异常仅在首次发现、分类/原因/数量变化、恢复归档状态或需要新的人工处理时汇报；历史聊天分类同一事实未变时保持原证据。每轮隔离单清单按上节报告，历史失败不计入本轮失败数，涉及失败的条目前加 ❌。不更改自动任务的系统通知策略、周期、模型或启停状态。
 
-归档与通知验收使用真实历史样本。分别核对正常归档、最近 3 轮异常保留、更早且已结束的异常归档、当前聊天保留和手动归档保持。确认只有历史隔离单或正常跳过的轮次不占异常名额，同一历史事实按原规则汇报。无样本的分支标明未验证。证据只保存 ID、分类、核验时间、分页结果及运行证据引用。自动任务 memory 仅记录最新检查点和未验分支，历史完整证据保留在 runtime。
+当前轮次在结束前保存本轮 `status-final.json`、私有结果和聊天与批次的绑定。以当前聊天的精确 ID 核对未置顶、无待用户处理事项，且 `run.status=closed`、owner 已退出、`execution.archive_eligible=true` 时，将 `set_thread_archived` 作为收尾的最后一个写操作，归档当前聊天并回查。当前轮归档独立于历史计划。归档失败时下一轮根据已保存的回执复查。其余当前轮次继续保留。
+
+归档与通知验收使用真实样本。分别核对当前成功轮次自归档、历史成功轮次补归档、最近 3 轮异常保留、更早且已结束的异常归档和手动归档保持。确认只有历史隔离单或正常跳过的轮次不占异常名额，同一历史事实按原规则汇报。无样本的分支标明未验证。证据只保存 ID、分类、核验时间、分页结果及运行证据引用。自动任务 memory 仅记录最新检查点和未验分支，历史完整证据保留在 runtime。
