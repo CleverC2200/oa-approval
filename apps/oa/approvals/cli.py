@@ -28,7 +28,8 @@ def main(argv=None):
     cleanup.add_argument('--execute', action='store_true')
     cleanup.add_argument('--finished-runtime', action='store_true', help='清理已关闭轮次的采集失败材料和批次副本')
     cleanup.add_argument('--batch-directory', type=Path, help='与 --finished-runtime 合用，限定本轮证据目录')
-    history = commands.add_parser('anomaly-archive-plan', help='用已核验的历史清单预览异常定时对话归档')
+    history = commands.add_parser('chat-archive-plan', aliases=['anomaly-archive-plan'],
+                                  help='用已核验的历史清单预览定时聊天归档')
     history.add_argument('--history-file', type=Path, required=True)
     history.add_argument('--current-thread-id', required=True)
     pending = commands.add_parser('start', aliases=['pending'], help='重新拉取待办并保持前台owner；EOF或finish安全结束')
@@ -137,10 +138,10 @@ def main(argv=None):
         parser.error('--review-file cannot change a closed review')
     root = args.root.expanduser().resolve()
     try:
-        if args.operation == 'anomaly-archive-plan':
-            from apps.oa.approvals.chat_history import anomaly_archive_plan
+        if args.operation in {'chat-archive-plan', 'anomaly-archive-plan'}:
+            from apps.oa.approvals.chat_history import chat_archive_plan
 
-            emit(anomaly_archive_plan(json.loads(args.history_file.read_text()), args.current_thread_id))
+            emit(chat_archive_plan(json.loads(args.history_file.read_text()), args.current_thread_id))
             return 0
         if args.operation == 'predict':
             from apps.oa.approvals.sources.prediction import predict, render_text
