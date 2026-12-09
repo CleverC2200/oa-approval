@@ -272,17 +272,23 @@ class ReadPage:
                     ["cwspbzje", *SUMMARY_FIELDS],
                 )
                 source_amount = (base.get("fkBxdKzb") or {}).get("cwspbzje")
-                matches = (
-                    number(source_amount) is not None
-                    and number(source_amount)
-                    == number(values["state"])
-                    == number(expected.get("cwspbzje"))
-                    and all(
-                        number(expected.get(k)) is not None
-                        and len(values["dom"][k]) == 1
-                        and number(values["dom"][k][0]) == number(expected[k])
-                        for k in ["cwspbzje", *SUMMARY_FIELDS]
+                state_amount = values.get("state")
+                summary_amount = expected.get("cwspbzje")
+                subsidy_dom = values["dom"]["cwspbzje"]
+                if all(amount in (None, "") for amount in (source_amount, state_amount, summary_amount)):
+                    subsidy_matches = len(subsidy_dom) == 1 and number(subsidy_dom[0]) == 0
+                else:
+                    subsidy_matches = (
+                        len(subsidy_dom) == 1
+                        and number(source_amount) is not None
+                        and number(source_amount) == number(state_amount) == number(subsidy_dom[0])
+                        and (summary_amount in (None, "") or number(summary_amount) == number(source_amount))
                     )
+                matches = subsidy_matches and all(
+                    number(expected.get(k)) is not None
+                    and len(values["dom"][k]) == 1
+                    and number(values["dom"][k][0]) == number(expected[k])
+                    for k in SUMMARY_FIELDS
                 )
                 fingerprint = json.dumps(values, sort_keys=True)
                 stable = (
