@@ -300,6 +300,89 @@ def test_tpm_exception_only_attachment_still_has_an_unread_record(tpm_attachment
     assert rejected['status'] == 'failed' and rejected['error_code'] == 'attachment_content_empty'
 
 
+@pytest.mark.parametrize('scenario', ['complete', 'business_pending', 'only_unread', 'wrong_source', 'unbound_detail'])
+def test_small_marketing_signoff_exception_retains_sources_and_continues_review(
+        tpm_attachment_approval, tmp_path, monkeypatch, scenario):
+    from apps.oa.materials.recognize import recognize
+
+    _, api, _, _, calls, _ = tpm_attachment_approval
+    api.rows[0]['workflow_key'] = 'small_marketing_fee'
+    api.resources = {'903': 'signed.png', '904': 'second.png'}
+    if scenario not in {'only_unread', 'unbound_detail'}:
+        api.resources['902'] = 'signed.png'
+    request_context = api.request_context
+    move_signoff = False
+
+    def small_marketing_context(request_id):
+        workflow, rows = request_context(request_id)
+        fields = workflow['workflowDetailTableInfos'][0]['workflowRequestTableRecords'][0]['workflowRequestTableFields']
+        signoff_ids = {'903'} if scenario == 'wrong_source' else {'903', '904'}
+        workflow['workflowRequestLogs'][0]['annexDocHtmls'] = ''.join(
+            field['filedHtmlShow'] for field in fields if field['fieldValue'] in signoff_ids)
+        if move_signoff:
+            workflow['workflowRequestLogs'].insert(0, {'annexDocHtmls': ''})
+        fields[:] = [field for field in fields if field['fieldValue'] not in signoff_ids]
+        if scenario == 'unbound_detail':
+            fields.append({'fieldName': 'fj', 'fieldShowName': '附件', 'fieldValue': '905',
+                           'filedHtmlShow': '[该字段暂不支持]'})
+        return workflow, rows
+
+    monkeypatch.setattr(api, 'request_context', small_marketing_context)
+    app = Approval(tmp_path / 'small', api=api, writer=api, source_policy=POLICY, configs=[{
+        'flow_key': 'small_marketing_fee', 'workflow_id': '195039', 'workflow_name': '合成小额市场费',
+    }])
+    run_id = app.pending()['run_id']
+    scope = {'request_id': '101', 'resource_ids': ['903', '904'], 'authorization_note': 'OA 原页面无法打开'}
+    if scenario == 'wrong_source':
+        with pytest.raises(ValueError, match='attachment_read_exception_target_changed'):
+            app.collect(run_id, expected_task_id=1, attachment_read_exception=scope)
+        assert calls == []
+        return
+    if scenario == 'unbound_detail':
+        with pytest.raises(RuntimeError, match='attachment_download_incomplete'):
+            app.collect(run_id, expected_task_id=1, attachment_read_exception=scope)
+        assert calls == []
+        return
+
+    collected = app.collect(run_id, expected_task_id=1, attachment_read_exception=scope)
+    material = json.loads(Path(collected['material_file']).read_text())
+    recorded = material['attachment_read_exception']
+    assert [item['resource_id'] for item in recorded['attachments']] == ['903', '904']
+    assert all(item['source_references'][0]['source_field_path'] == 'workflowRequestLogs[0].annexDocHtmls'
+               for item in recorded['attachments'])
+    assert calls == ([] if scenario == 'only_unread' else ['902'])
+    assert 'attachment_presence' not in material
+    if scenario == 'only_unread':
+        report = recognize(material_file=Path(collected['material_file']), output_dir=tmp_path / 'recognized')
+        assert report['status'] == 'skipped' and report['reason'] == 'authorized_attachment_unread'
+    else:
+        report = recognition_report(app.store.get_task(1))
+        assert [item['resource_id'] for item in material['resources']] == ['902']
+    app.dispatch_review(run_id, expected_task_id=1, agent_id='reviewer',
+                        agent_workflow_key='small_marketing_fee', recognition=report)
+    assessment = completed_review(app, 1)
+    opinion = '附件完整性：适用材料已核对。'
+    if scenario != 'complete':
+        assessment |= {'status': 'business_pending', 'rule_basis': '签核附件无法打开'}
+        opinion = '⚠️ 附件完整性：签核附件 903 无法打开，清单归属待核。'
+    assert deliver_and_submit(app, 1, opinion=opinion, recognition=report,
+                              review_assessment=assessment)['status'] == 'preview'
+    api.resources['903'] = 'changed.png'
+    with pytest.raises(ValueError, match='attachment_read_exception_target_changed'):
+        app.submit(1, confirm_write=True)
+    api.resources['903'] = 'signed.png'
+    move_signoff = True
+    with pytest.raises(ValueError, match='attachment_read_exception_target_changed'):
+        app.submit(1, confirm_write=True)
+    assert not api.posts and not app.inspect(1)['submissions']
+    move_signoff = False
+    assert app.submit(1, confirm_write=True)['status'] == 'submitted'
+    assert api.posts == [('101', opinion)]
+    details = app.inspect(1)
+    assert details['task']['material_file'] is None
+    assert details['review_assessments'][-1]['assessment']['unread_signoff_attachments'] == recorded['attachments']
+
+
 def test_collect_freezes_material_and_default_submit_is_preview(tmp_path):
     app, api = service(tmp_path)
     run = app.pending()

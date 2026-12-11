@@ -65,7 +65,7 @@ def main(argv=None):
     collect.add_argument('--include-travel-order-invoices', action='store_true',
                          help='仅对本次明确指定的差旅任务额外采集胜意线上火车订单发票')
     collect.add_argument('--travel-read-exception-file', type=Path, help='本单独立授权的商旅受限读取记录')
-    collect.add_argument('--attachment-read-exception-file', type=Path, help='本次独立授权跳过一份 TPM 附件的记录')
+    collect.add_argument('--attachment-read-exception-file', type=Path, help='本次授权跳过指定 TPM 附件或小额市场费签核附件的记录')
     copy_materials = commands.add_parser('copy-materials', help='把本轮冻结材料复制到随审批回收的私有目录')
     copy_materials.add_argument('--run-id', required=True)
     copy_materials.add_argument('--task-id', type=int, required=True)

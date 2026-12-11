@@ -339,7 +339,8 @@ class Approval:
         assessment = validate_assessment(task, review_assessment)
         if material.get('travel_read_exception') and assessment['status'] == 'complete':
             raise ValueError('travel_exception_requires_business_pending')
-        if material.get('attachment_read_exception') and assessment['status'] == 'complete':
+        tpm_attachment_scope = material.get('attachment_read_exception') if task['workflow_key'] == 'tpm_small_marketing_fee' else None
+        if tpm_attachment_scope and assessment['status'] == 'complete':
             raise ValueError('attachment_exception_requires_business_pending')
         if assessment['status'] not in {'complete', 'business_pending'}:
             self.store.assess_review(task, assessment)
@@ -353,8 +354,8 @@ class Approval:
             opinion = business.build_plan(material, recognition)['remark']
         if not isinstance(opinion, str) or not opinion.strip():
             raise ValueError('opinion_required')
-        if scope := material.get('attachment_read_exception'):
-            disclosure = f"附件 {scope['resource_id']} 未读取"
+        if tpm_attachment_scope:
+            disclosure = f"附件 {tpm_attachment_scope['resource_id']} 未读取"
             if not any('附件完整性' in line and disclosure in line for line in opinion.splitlines()):
                 raise ValueError('attachment_exception_opinion_missing_resource')
         if task['workflow_key'] == 'travel_expense':

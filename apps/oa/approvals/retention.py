@@ -95,9 +95,13 @@ def _assessment(store, submission):
                            if item['run_id'] == submission['run_id']
                            and item['material_sha256'] == submission['material_sha256']
                            and item['assessment']['status'] in {'complete', 'business_pending'}), {})
-    if assessment.get('status') == 'complete':
-        return {'status': 'complete'}
-    return {key: assessment[key] for key in ASSESSMENT_FIELDS if key in assessment}
+    retained = ({'status': 'complete'} if assessment.get('status') == 'complete'
+                else {key: assessment[key] for key in ASSESSMENT_FIELDS if key in assessment})
+    if submission['workflow_key'] == 'small_marketing_fee':
+        material = json.loads(store.get_task(submission['task_id'])['material_json'] or '{}')
+        if unread := material.get('attachment_read_exception', {}).get('attachments'):
+            retained['unread_signoff_attachments'] = unread
+    return retained
 
 
 def _compact(store, submission, assessment):
