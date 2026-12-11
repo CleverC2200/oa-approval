@@ -624,14 +624,30 @@ def _collect_case(
     skipped_attachment = None
     attachment_scope = None
     if attachment_read_exception is not None:
-        resource_id = attachment_read_exception['resource_id']
-        if resource_id in original_sources:
+        if config['flow_key'] == 'small_marketing_fee':
+            skipped_ids = attachment_read_exception['resource_ids']
+            skipped = {'attachments': attachment_exception.select_signoff(form_resources, skipped_ids)}
+        else:
+            resource_id = attachment_read_exception['resource_id']
+            skipped_ids = [resource_id]
+            skipped_attachment = attachment_exception.select(workflow, raw_resources, form_resources, resource_id)
+            skipped = {'attachment': skipped_attachment}
+        if any(resource_id in original_sources for resource_id in skipped_ids):
             raise ValueError('attachment_read_exception_target_changed')
-        skipped_attachment = attachment_exception.select(workflow, raw_resources, form_resources, resource_id)
         attachment_scope = attachment_exception.freeze(
-            {**attachment_read_exception, 'attachment': skipped_attachment}, workflow, raw_resources,
+            {**attachment_read_exception, **skipped}, workflow, raw_resources,
             origins=source_policy.attachments, input_file=input_file)
-        logical_resources = [item for item in logical_resources if resources.resource_key(item) != resource_id]
+        logical_resources = [item for item in logical_resources if resources.resource_key(item) not in skipped_ids]
+        if config['flow_key'] == 'small_marketing_fee' and not logical_resources:
+            unbound = [field['path'] for field in evidence_packet.extract_fields(workflow)
+                       if (field['field_name'] in {'fj', 'fpfj', 'glfp'} or '附件' in field['name'])
+                       and field['name'] != '附件数量'
+                       and (field['raw_value'].strip() or not official_sql._attachment_placeholder_html(
+                           field['attachment_html'], field_code=field['field_name']))]
+            if unbound or (_declared_attachment_count(workflow) or 0) > len(skipped_ids):
+                raise CollectionFailure('attachment_download_incomplete', diagnostics=[
+                    {'stage': 'attachment_download', 'reason': 'declared_attachment_unbound', 'source_path': path}
+                    for path in unbound])
     attachment_deduplication: list[dict[str, str]] = []
     if str(config.get("flow_key") or "") == _PACKAGING_FLOW:
         logical_resources, attachment_deduplication = _prepare_packaging_resources(
@@ -807,9 +823,13 @@ def _collect_case(
                          'source_field_path': skipped_attachment['source_field_path'],
                          'message': 'OA 文件记录与下载均为零字节，附件未读，须在预审意见中列明。'
                                     if zero_byte else '附件按本次用户授权跳过，内容未核实，须在预审意见中列明。'})
+    warnings.extend({'code': 'signoff_attachment_unavailable_on_oa_page', 'resource_id': item['resource_id'],
+                     'source_references': item['source_references'],
+                     'message': 'OA 原页面无法打开此签核附件，请核对是否影响审批条件。'}
+                    for item in (attachment_scope or {}).get('attachments', []))
     empty_fields = {}
     if (config.get("flow_key") in {"general_expense", "small_marketing_fee", "tpm_small_marketing_fee"} and not logical_resources
-            and skipped_attachment is None
+            and attachment_scope is None
             and not authority_facts and not invoice_evidence.get("invoices")):
         empty_fields = official_sql.confirmed_empty_attachment_fields(
             workflow, request_id=str(request_id), workflow_key=str(config["flow_key"]))
