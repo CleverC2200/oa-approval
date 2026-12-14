@@ -181,9 +181,9 @@ def command(root, *arguments):
     return [sys.executable, '-m', 'apps.oa.approvals.cli', '--root', str(root), *arguments]
 
 
-def test_temporary_refund_demo_preview_preserves_opinion_and_review_evidence(tmp_path, monkeypatch, capsys):
-    from apps.oa.approvals import cli, demo
-    from tests.approvals.review_fixtures import review_input
+@pytest.fixture
+def refund_evidence(monkeypatch):
+    from apps.oa.approvals import demo
 
     workflow = 'dealer_temporary_refund'
     monkeypatch.setattr(demo, 'CONFIGS', [
@@ -219,6 +219,15 @@ def test_temporary_refund_demo_preview_preserves_opinion_and_review_evidence(tmp
                 'resources': [], 'prepared': {}, 'attachment_presence': {'status': 'confirmed_empty'}}
 
     monkeypatch.setattr(demo, 'collect_demo', collect)
+    return evidence
+
+
+def test_temporary_refund_demo_preview_preserves_opinion_and_review_evidence(tmp_path, monkeypatch, capsys, refund_evidence):
+    from apps.oa.approvals import cli
+    from tests.approvals.review_fixtures import review_input
+
+    workflow = 'dealer_temporary_refund'
+    evidence = refund_evidence
     opinion = '\n'.join([
         '✅ 退款资格：F001 公司客户 901 的代配送合同已签署，仍在有效期内。',
         '❌ 退款金额：第 1 笔申请 125.00 元，下单剩余 100.00 元，超额 25.00 元。',
@@ -257,6 +266,64 @@ def test_temporary_refund_demo_preview_preserves_opinion_and_review_evidence(tmp
     shown = json.loads(capsys.readouterr().out)
     assert shown['reviews'][0]['opinion'] == opinion
     assert shown['submissions'] == []
+
+
+@pytest.mark.parametrize('delayed, missing', [(False, False), (True, False), (False, True)])
+def test_verified_refund_retains_only_private_query_scope(tmp_path, monkeypatch, capsys, refund_evidence, delayed, missing):
+    from datetime import datetime, timezone
+    from apps.oa.approvals import cli, demo
+    from apps.oa.approvals.sources import dealer_finance_delivery
+    from tests.approvals.review_fixtures import collect_for_review, deliver_and_submit
+
+    if missing:
+        refund_evidence.pop('observed_at')
+        refund_evidence['company_code'] = None
+    refund_evidence['items'].append({'customer': '805', 'amount': '10.00'})
+    refund_evidence['customers']['805'] = {'company': refund_evidence['company_code']}
+    app = demo.create_demo(tmp_path)
+    monkeypatch.setattr(dealer_finance_delivery, 'validate', lambda *args, **kwargs: None)
+    send = app.writer.submit_and_verify
+
+    def submit(request_id, opinion, *, dealer_finance_context):
+        result = send(request_id, opinion)
+        app.api.handled[0]['handled_at'] = datetime.now(timezone.utc).isoformat()
+        if delayed:
+            raise TimeoutError
+        return result
+
+    monkeypatch.setattr(app.writer, 'submit_and_verify', submit)
+    run_id = app.pending()['run_id']
+    collected = collect_for_review(app, run_id, expected_task_id=1, agent_id='reviewer',
+                                   agent_workflow_key='dealer_temporary_refund')
+    material = Path(collected['material_file'])
+    opinion = '合成临时退款意见'
+    assert deliver_and_submit(app, 1, opinion=opinion)['opinion'] == opinion
+    delivery = json.loads(app.inspect(1)['reviews'][0]['delivery_json'])
+    record = Path(delivery['assessment']['evidence_files'][0])
+    assert record.is_file()
+    result = app.submit(1, confirm_write=True)
+    if delayed:
+        assert result['status'] == 'unknown' and material.exists()
+        assert 'refund_observation' not in app.inspect(1)['submissions'][0]['result_json']
+        result = app.postcheck(1)
+    assert result['status'] == 'submitted'
+    assert not material.exists() and not record.exists()
+    for response in (result, app.submit(1, confirm_write=True), app.postcheck(1)):
+        assert 'refund_observation' not in json.dumps(response)
+    show = ['--root', str(tmp_path), 'show', '--task-id', '1']
+    assert cli.main(show) == 0
+    assert 'refund_observation' not in capsys.readouterr().out
+    assert cli.main([*show, '--full']) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown['task']['material_json'] is None
+    assert shown['reviews'][0]['opinion'] == opinion
+    submission, = shown['submissions']
+    assert 'remaining_order_limit' not in submission['result_json']
+    assert json.loads(submission['result_json'])['refund_observation'] == {
+        'observed_at': None if missing else '2026-10-22T10:00:00+08:00',
+        'company_code': None if missing else 'F001', 'customer_codes': ['805', '901'], 'statement_month': '202609',
+    }
+    app.store.connection.close()
 
 
 @pytest.mark.parametrize('arguments', [(), ('--agent-id', 'reviewer'),

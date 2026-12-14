@@ -397,6 +397,31 @@ class Approval:
         return {'task_id': task_id, 'status': 'reviewed', 'review_id': review['id'],
                 'evidence_files': json.loads(review['delivery_json'])['assessment']['evidence_files']}
 
+    def _submission_state(self, task):
+        submissions = self.store.details(task['id'])['submissions']
+        if task['workflow_key'] == 'dealer_temporary_refund':
+            for attempt in submissions:
+                receipt = json.loads(attempt['result_json'])
+                if 'refund_observation' in receipt:
+                    del receipt['refund_observation']
+                    attempt['result_json'] = encoded(receipt)
+        return {'task_id': task['id'], 'status': task['status'], 'submissions': submissions}
+
+    def _finish_submission(self, task, submission_id, status, result, material=None):
+        receipt = result | auth_diagnostics.receipt()
+        if status == 'submitted' and task['workflow_key'] == 'dealer_temporary_refund':
+            evidence = material['dealer_finance_evidence']
+            receipt['refund_observation'] = {
+                'observed_at': evidence.get('observed_at'),
+                'company_code': evidence.get('company_code'),
+                'customer_codes': sorted(evidence['customers']),
+                'statement_month': evidence.get('statement_month'),
+            }
+        self.store.finish_submission(submission_id, status, receipt)
+        if status == 'submitted':
+            result['cleanup'] = retention.cleanup(self.store, execute=True, task_id=task['id'])
+        return {'task_id': task['id'], 'status': status, **result}
+
     @auth_diagnostics.observed
     def submit(self, task_id, *, confirm_write=False, allow_overseas=False, run_id=None):
         with self._writer_lock(), auth_recovery.record_prewrite(self.store, task_id, confirm_write):
@@ -404,7 +429,7 @@ class Approval:
             if run_id is not None and task['last_run_id'] != run_id:
                 raise ValueError('task_run_mismatch')
             if task['status'] in {'submitted', 'unknown', 'submitting'}:
-                return {'task_id': task_id, 'status': task['status'], 'submissions': self.store.details(task_id)['submissions']}
+                return self._submission_state(task)
             if task['status'] not in {'reviewed', 'preview'}:
                 raise ValueError('task_not_reviewable')
             self.store.require_dispatchable(task['last_run_id'])
@@ -487,10 +512,7 @@ class Approval:
             if delivery is not None:
                 result['delivery'] = delivery
             status = receipts.submission_status(result)
-            self.store.finish_submission(submission, status, result | auth_diagnostics.receipt())
-            if status == "submitted":
-                result["cleanup"] = retention.cleanup(self.store, execute=True, task_id=task_id)
-            return {"task_id":task_id,"review_id":review["id"],"status":status,**result}
+            return self._finish_submission(task, submission, status, result, material) | {'review_id': review['id']}
 
     @auth_diagnostics.observed
     def postcheck(self, task_id, *, confirmation_note=None, expected_submission_id=None):
@@ -503,7 +525,7 @@ class Approval:
         with self._writer_lock():
             task = self.store.get_task(task_id)
             if task["status"] == "submitted":
-                return {"task_id":task_id,"status":"submitted","submissions":self.store.details(task_id)["submissions"]}
+                return self._submission_state(task)
             if task["status"] not in {"unknown","submitting","submitted"}:
                 raise ValueError("submission_not_started")
             from apps.oa.approvals.sources.writer import handled_since
@@ -519,15 +541,13 @@ class Approval:
                 result = verify(self._api(), task['request_id'], sent_review['opinion'],
                     submission['started_at'], delivery)
                 status = receipts.submission_status(result)
-                self.store.finish_submission(submission['id'], status, result | auth_diagnostics.receipt())
-                if status == 'submitted':
-                    result['cleanup'] = retention.cleanup(self.store, execute=True, task_id=task_id)
-                return {'task_id': task_id, 'status': status, **result}
+                return self._finish_submission(task, submission['id'], status, result)
             if confirmation_note is not None and submission['id'] != expected_submission_id:
                 raise ValueError('confirmation_submission_changed')
             pending_rows = self._api().pending_rows()
             pending = any(str(row.get("request_id")) == task["request_id"] for row in pending_rows)
             handled = None
+            material = None
             if task['workflow_key'] == 'dealer_closure':
                 material = json.loads(task['material_json'])
                 if material['dealer_closure_evidence']['submission_context']['delivery_kind'] == 'comment':
@@ -535,7 +555,8 @@ class Approval:
                     handled = dealer_closure.feedback_verified(self._api(), material,
                         details['reviews'][-1]['opinion'], submission['started_at'])
             if task['workflow_key'] in flows.DEALER_FINANCE_KEYS:
-                context = json.loads(task['material_json'])['dealer_finance_evidence']['submission_context']
+                material = json.loads(task['material_json'])
+                context = material['dealer_finance_evidence']['submission_context']
                 pending = dealer_finance_delivery.pending_matches(pending_rows, context)
                 if context['delivery_kind'] == 'comment':
                     sent_review = next(review for review in details['reviews'] if review['id'] == submission['review_id'])
@@ -569,10 +590,7 @@ class Approval:
                 if status == 'unknown':
                     result.update({key: original_result[key] for key in ('failure_code', 'response_code')
                                    if key in original_result})
-            self.store.finish_submission(submission["id"], status, result | auth_diagnostics.receipt())
-            if status == "submitted":
-                result["cleanup"] = retention.cleanup(self.store, execute=True, task_id=task_id)
-            return {"task_id":task_id,"status":status,**result}
+            return self._finish_submission(task, submission['id'], status, result, material)
 
     def inspect(self, task_id):
         from apps.oa.approvals.client import collection_failure_info

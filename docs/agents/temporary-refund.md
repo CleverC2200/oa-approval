@@ -8,6 +8,8 @@
 
 在[核对记录](../../.agents/skills/oa-finance-preaudit/references/review-assessment.md#审核交付)保留流程编号、实际节点及在途或归档状态、申请金额、各来源可确认的取数时点、原值、查询结果和比对依据，记录影响结论的取数缺口。用 `dealer_finance_evidence.observed_at` 标记本轮采集时点，各来源的独立时点以实际证据为准。归档单区分原审批时点和本轮采集时点。未阅转发提交批注，正常流程仅在 RPA 预审节点提交意见。
 
+提交并回查核实后，原始材料和核对记录按原规则清理。需追溯时，用 `python -m apps.oa approvals --root <运行目录> show --task-id <任务ID> --full` 查看私有回执 `submissions[].result_json` 中的 `refund_observation`。仅留存本轮采集时点、公司代码、查询客户代码和对账月份，沿用回执权限和期限。采集时点或公司缺失时保留空值，不用提交时间或回查时间推算，不补写历史回执。
+
 ## 审核条件
 
 | 审核项 | 按本单证据判断 |
