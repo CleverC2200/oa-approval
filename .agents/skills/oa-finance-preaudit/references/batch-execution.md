@@ -48,7 +48,9 @@
 
 无写授权时，先 `deliver`，再用 `preview --task-id <ID>` 或默认 `submit` 保存预览状态。有写授权时，核对已保存交付后用 `submit --task-id <ID> --confirm-write YES` 串行提交，不先积累预览；海外同时要求独立授权及 `--allow-overseas YES`。`submit` / `preview` 只消费已保存交付，不接受意见、识别、观察或审核结果文件。之后另行授权提交已有预览时，暂停新领取，按本次有界范围串行处理，继续核对目标和冻结材料。
 
-收取结果时按[审核交付](../SKILL.md#形成并交回意见)的一次最终交付核对实际 Agent 身份、代次、`task_id` 和冻结材料版本，旧代次消息不能覆盖新任务。队列、实际 Agent 领取计数、在途容量、下一候选及回执验收统一读取 `status --run-id <本轮 run_id> --view batch`。主 Agent 工作表只补充授权范围、逻辑槽位、原生工具会话及文件引用，计数引用公开状态快照，不另行加减维护。批次目录只落状态汇总、任务标识及回执。需要落盘的完整 show、人工补单、排障和复读文件，都放在其实际 `material_file` 同级的 `diagnostics/` 等可见子目录，用普通材料、图片或 JSON 文件。采集尚未生成材料时用本单诊断记录的 `material_directory`。随单文件在最终回执核实后由审批入口一起清理。已确认的意见、待核事项和回执可从审批账本查询。
+收取结果时按[审核交付](../SKILL.md#形成并交回意见)的一次最终交付核对实际 Agent 身份、代次、`task_id` 和冻结材料版本，旧代次消息不能覆盖新任务。队列、实际 Agent 领取计数、在途容量、下一候选及回执验收统一读取 `status --run-id <本轮 run_id> --view batch`。主 Agent 工作表只补充授权范围、逻辑槽位、原生工具会话及文件引用，计数引用公开状态快照，不另行加减维护。批次目录保存状态汇总、任务标识及回执。完整 show、排障和复读文件放在本单 `material_file` 同级的 `diagnostics/` 等子目录。采集尚未生成材料时用本单诊断记录的 `material_directory`。随单文件在最终回执核实后由审批入口处理。
+
+小时轮、人工补跑和恢复轮如需在本轮提交后继续核对冻结材料，提交前使用同一 owner 的 `copy-materials --run-id <本轮ID> --task-id <任务ID> --material-sha256 <本单冻结SHA>`。用返回的 `directory` 读取副本。原件和任务材料目录继续用于审核与提交。证据目录只写副本路径及回执，将冻结材料副本交给 `copy-materials` 管理。
 
 关闭后需要核对耗时时，使用 `bash .codex/python.sh .codex/approval_timings.py --root "$OA_RUNTIME_ROOT" --run-id "$OA_RUN_ID"`。账本提供材料落库、审核落库、识别和提交回查的时间。这些时间用于核对流程，业务审核仍以原始来源和归属为准。
 
@@ -111,4 +113,4 @@
 bash .codex/python.sh -m apps.oa.approvals --root "${OA_RUNTIME_ROOT:?}" status --run-id "${OA_RUN_ID:?}" --view batch
 ```
 
-`finish` 等待当前采集与 Writer 完成并落盘，再关闭本轮、socket 并释放 `approval.lock`；正常批次先完成逐单验收再调用它。关闭回执和批次状态的 `cleanup` 记录当时待清理的单据及原因。普通关闭执行清理。失联关闭先保存当时的待清理记录，启动或普通关闭时补扫。保留关闭回执，等待原 owner 工具会话退出，最后确认指定轮次 `run.status=closed`、`owner.reachable=false`；整批完成还须 `closeout.complete=true`。提前轮换或停止排空时核对 `closeout.drained=true` 并说明未领取数。`finish` 返回 `closed` 只证明轮次关闭。使用上述公开查询收尾，无需临时读库。EOF 同样触发安全关闭；采集或 Writer 客户端断开仍完成并保存原操作；采集进程异常登记技术失败，Writer 异常退出保留已保存交付，已有 started 尝试转为 unknown 并阻断。进程收到 SIGTERM/SIGHUP 时同样等待两者收尾；强制终止不清除未结束回执，不重发。
+`finish` 等待当前采集与 Writer 完成并落盘，再关闭本轮、socket 并释放 `approval.lock`；正常批次先完成逐单验收再调用它。关闭回执和批次状态的 `cleanup` 记录材料回收结果。核对 `cleanup.copy_cleanup.unprocessed_copies`，逐项保留路径与原因。已核实提交副本由普通关轮自动回收，意见、待核事项和回执可从账本查询。失联关闭保存当时的待清理记录，下一次启动补扫。关轮后回查确认成功时，同一回查入口尝试收尾该轮已登记副本。保留关闭回执，等待原 owner 工具会话退出，最后确认指定轮次 `run.status=closed`、`owner.reachable=false`；整批完成还须 `closeout.complete=true`。提前轮换或停止排空时核对 `closeout.drained=true` 并说明未领取数。`finish` 返回 `closed` 只证明轮次关闭。使用上述公开查询收尾，无需临时读库。EOF 同样触发安全关闭；采集或 Writer 客户端断开仍完成并保存原操作；采集进程异常登记技术失败，Writer 异常退出保留已保存交付，已有 started 尝试转为 unknown 并阻断。进程收到 SIGTERM/SIGHUP 时同样等待两者收尾；强制终止不清除未结束回执，不重发。

@@ -78,7 +78,7 @@ bash .codex/python.sh -m apps.oa.approvals --root "${OA_RUNTIME_ROOT:?}" finish 
 
 `deliver` 必须提供 `--review-file`，记录本次实际审核完成状态、材料版本及证据，保存成功才释放审核槽。`submit` 与 `preview` 只消费已保存结果；格式和失败分支见[提交前审核结果](.agents/skills/oa-finance-preaudit/references/review-assessment.md)。提前关闭的原因通过 `finish --stop-file` 保存，最终汇报读取 `status --view batch` 的 `execution`，不能只依据提交回执判断整轮正常。材料保留见下文。
 
-新轮默认排除同一次投递的历史预览，以及已生成意见但没有提交尝试的排队或待提交任务，保留原意见等待明确授权；新的投递身份仍可入队。提交默认只写本地预览；真实写入需要当前授权及 `--confirm-write YES`，海外还需独立的 `--allow-overseas YES`。预览、失败登记和回查的本地写入与外部写入分别由 help 标明。结果未知只回查，不自动重发。轮次结束不表示所有外部业务已完成。有积压的独立对话接续使用 `finish --require-drained --handoff` 返回的信息与 `start --continue-from <前轮ID>`，执行约定见[连续处理规则](.agents/skills/oa-finance-preaudit/references/hourly-dispatch.md)。
+新轮默认排除同一次投递的历史预览，以及已生成意见但没有提交尝试的排队或待提交任务，保留原意见等待明确授权；新的投递身份仍可入队。小时轮因 OA 鉴权中断且未发起写入的单据，按[写前鉴权中断](.agents/skills/oa-finance-preaudit/references/hourly-dispatch.md#写前鉴权中断)核对逐笔证据和当前授权。提交默认只写本地预览；真实写入需要当前授权及 `--confirm-write YES`，海外还需独立的 `--allow-overseas YES`。预览、失败登记和回查的本地写入与外部写入分别由 help 标明。结果未知只回查，不自动重发。轮次结束不表示所有外部业务已完成。有积压的独立对话接续使用 `finish --require-drained --handoff` 返回的信息与 `start --continue-from <前轮ID>`，执行约定见[连续处理规则](.agents/skills/oa-finance-preaudit/references/hourly-dispatch.md)。
 
 明确授权重审已有预览或未提交意见时，使用 `start --request-id <申请ID> --retry-reviewed YES`，重新领取、采集完整材料并审核；旧意见保留。该参数不继承到后续接续，也不授权真实写入。历史失败的候选查询、授权恢复及接受时间排序见[失败待办恢复](.agents/skills/oa-finance-preaudit/references/hourly-dispatch.md#采集停滞与历史失败)。
 
@@ -108,11 +108,21 @@ bash .codex/python.sh -m apps.oa.references import-tpm --help
 
 本地 prepare 保留原件、资源和父级归属，使用新输出目录；本地来源不构成已核实的 OA 来源。识别可能调用模型，调用前按当前授权选择材料与范围。阅读副本不能代替原件。
 
-读取 RAR5 分卷时，将同一来源的 `.partN.rar` 原件一起交给材料准备。程序核对卷号、卷尾和跨卷文件衔接，再用 PATH 中的 `7zz` 校验和解包。支持用一个跨越所有卷的数据成员的校验值核验完整卷组。含多个数据成员的卷组缺少可验证的整组关联，保留原件和失败诊断。每卷保留原件及出处，展开项可回查完整卷组。通过验证的卷组按单成员 160 MiB、总解包 200 MiB 限制读取。嵌套归档及它展开的内容都计入总量，并受同一解包时限约束。macOS 可使用 `brew install sevenzip`，也可将官方 26.06 发行版的 `7zz` 放入 PATH。 [7-Zip 26.06](https://github.com/ip7z/7zip/releases/tag/26.06)
+读取 RAR5 分卷时，将同一来源的 `.partN.rar` 原件一起交给材料准备。程序核对卷号、卷尾和跨卷文件衔接，再用 PATH 中的 `7zz` 校验和解包。支持用一个跨越所有卷的数据成员的校验值核验完整卷组。含多个数据成员的卷组缺少可验证的整组关联，保留原件和失败诊断。每卷保留原件及出处，展开项可回查完整卷组。通过验证的卷组按单成员 160 MiB、总解包 200 MiB 限制读取。嵌套归档及它展开的内容都计入总量，并受同一解包时限约束。macOS 生产环境使用带 RAR5 解码器的官方 `7zz`。Homebrew 26.06 构建能列出 RAR5 格式，但现场压缩分卷的完整性校验返回 `Unsupported Method`。 [7-Zip 26.06 官方发行版](https://github.com/ip7z/7zip/releases/tag/26.06)
+
+在 Apple Silicon 上下载官方的 `7z2606-mac.tar.xz`，解包前核对发行包的 SHA-256。其他平台使用同一官方页面上的对应构建及其校验值。
+
+```bash
+printf '%s  %s\n' 'b6f17920b4240940461dac8ef4009891881ac44d2a5ead625ede2ec8472185dd' '7z2606-mac.tar.xz' | shasum -a 256 -c -
+```
+
+将解出的 `7zz` 放在审批进程的 PATH 中。macOS 生产入口使用 `~/.local/bin/7zz`。从该进程使用的环境确认 `command -v 7zz` 选中官方二进制，`7zz i` 的 Codecs 列表有 `Rar5` 解码器，再用 `materials prepare` 解开一组已知完整的压缩 RAR5 分卷。
 
 当前节点提交并回查确认后，账本保留实际提交的意见、最终审核版本的待核事项、回执及查询和防重所需的标识。本地附件原件、历次采集材料、解析文件及库内材料正文随该单清理。按规则留有业务待核项，以及曾失败后重试成功的单据，同样按最终回执处理。未提交、预览、结果不明以及未完成任务共用的材料保留。清理失败或遇到文件仍在使用时，保留回执和待清理标记，在启动或收尾时补扫。新节点重新采集、审核。
 
 历史资料默认只读预览，使用 `bash .codex/python.sh -m apps.oa.approvals --root /absolute/runtime/root cleanup`，结果含逐单回执标识、候选路径和文件分配量。历史清理获授权且当前 owner 退出后才追加 `--execute`。此命令处理指定 root 的已核实单据。独立分析和范围外文件需要单独核对。数据库精简后可在维护窗口压缩 SQLite，日常处理会复用已释放页。账本到期检查只处理已经清理、超过 365 天且符合原有核验和时限条件的记录。
+
+关轮副本使用 [批次执行规则的 `copy-materials` 入口](.agents/skills/oa-finance-preaudit/references/batch-execution.md)，普通关轮和回查成功后的收尾按登记回收。历史批次或补跑目录使用 `cleanup --finished-runtime` 预览，可用 `--batch-directory` 限定证据目录。预览列出可回收副本、未处理路径与原因。历史实际清理沿用单独授权。
 
 附件缓存默认同 root，显式 `OA_FINANCE_PREAUDIT_CACHE_DB` 可共享或禁用。凭据保存在进程环境或工作树外的私有配置中。
 

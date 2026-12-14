@@ -161,16 +161,16 @@ def test_pending_summary_keeps_stdin_collect_and_default_preview(tmp_path, pendi
     from tests.approvals.review_fixtures import review_input
 
     monkeypatch.setattr(sys, 'stdin', review_input(tmp_path, [
-        {'operation': 'collect_for_review', 'agent_id': 'travel-reviewer', 'expected_task_id': 1,
-         'agent_workflow_key': 'travel_expense'},
+        {'operation': 'collect_for_review', 'agent_id': 'expense-reviewer', 'expected_task_id': 1,
+         'agent_workflow_key': 'general_expense'},
         {'operation': 'deliver_and_submit', 'task_id': 1, 'opinion': '合成离线演示意见。', 'writer_operation': operation},
         {'operation': 'finish'}]))
-    assert cli.main(['--root', str(tmp_path), 'pending', '--demo']) == 0
+    assert cli.main(['--root', str(tmp_path), 'pending', '--demo', '--workflow', 'general_expense']) == 0
     started, collected, dispatched, saved, preview = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert dispatched['status'] == 'reviewing' and saved['status'] == 'reviewed'
-    assert started['total'] == started['shown'] == 3
+    assert started['total'] == started['shown'] == 1
     assert started['truncated'] is False
-    assert collected['request_id'] == '90001'
+    assert collected['request_id'] == '90003'
     assert preview['status'] == 'preview'
     assert preview.get('delivery', {}).get('action') == ('submit' if finance_policy else None)
     with sqlite3.connect(tmp_path / 'approval.sqlite3') as database:
@@ -179,6 +179,84 @@ def test_pending_summary_keeps_stdin_collect_and_default_preview(tmp_path, pendi
 
 def command(root, *arguments):
     return [sys.executable, '-m', 'apps.oa.approvals.cli', '--root', str(root), *arguments]
+
+
+def test_temporary_refund_demo_preview_preserves_opinion_and_review_evidence(tmp_path, monkeypatch, capsys):
+    from apps.oa.approvals import cli, demo
+    from tests.approvals.review_fixtures import review_input
+
+    workflow = 'dealer_temporary_refund'
+    monkeypatch.setattr(demo, 'CONFIGS', [
+        {'flow_key': workflow, 'workflow_id': '195056', 'workflow_name': '合成临时退款'},
+    ])
+    evidence = {
+        'flow_number': 'DEMO-REFUND', 'company_code': 'F001',
+        'observed_at': '2026-10-22T10:00:00+08:00', 'statement_month': '202609',
+        'submission_context': {'workflow_id': '195056', 'delivery_kind': 'approval',
+                               'actual_node': {'currentnodetype': '1', 'nodename': 'RPA预审'}},
+        'items': [{'customer': '901', 'amount': '125.00'}],
+        'customers': {'901': {
+            'company': 'F001',
+            'credit': {'status': 'read', 'value': {'customer_code': '0000000901', 'remaining_order_limit': '100.00'}},
+            'bi': {'status': 'read', 'value': [
+                {'company_code': 'F001', 'cust_code': '901', 'three_financing_amt': '0.00'},
+            ]},
+            'dms': {'status': 'read', 'value': {
+                'ka_contracts': [{
+                    'customer_code': '901', 'header_customer': '901',
+                    'contract_subject': 'F001', 'header_company': 'F001', 'dms_signature_completed': True,
+                    'start_time': '2026-01-01', 'end_time': '2026-12-31',
+                }],
+                'statements': [{'year_and_month': '202609', 'contract_subject': None}],
+                'refund_applications': [],
+            }},
+        }},
+        'resource_inventory': {'count': 0, 'source': 'getRequestResources'},
+    }
+
+    def collect(request_id, **_options):
+        return {'request_id': request_id, 'workflow_key': workflow, 'dealer_finance_evidence': evidence,
+                'resources': [], 'prepared': {}, 'attachment_presence': {'status': 'confirmed_empty'}}
+
+    monkeypatch.setattr(demo, 'collect_demo', collect)
+    opinion = '\n'.join([
+        '✅ 退款资格：F001 公司客户 901 的代配送合同已签署，仍在有效期内。',
+        '❌ 退款金额：第 1 笔申请 125.00 元，下单剩余 100.00 元，超额 25.00 元。',
+        '✅ 三方融资：F001 公司客户 901 近 6 个月无三方融资。',
+        '⚠️ 客户账户情况：客户 901 的预提余额、各科目特别总账余额及免投冰柜台数待核，账务记录未提供这些数据。',
+        '⚠️ 9月对账单：DMS 对账单的公司主体未记录，同主体归属及签署状态待核。',
+        '⚠️ 退款申请书：第 1 笔未取得对应退款书，签署、公司及客户、金额（含大写）、款项性质和收款账户（户名、账号、开户行）待核。',
+    ])
+
+    def requests():
+        yield {'operation': 'collect_for_review', 'expected_task_id': 1, 'agent_id': 'refund-reviewer',
+               'agent_workflow_key': workflow}
+        with sqlite3.connect(tmp_path / 'approval.sqlite3') as connection:
+            material_file, material_sha256 = connection.execute(
+                'SELECT material_file, material_sha256 FROM tasks WHERE id=1').fetchone()
+        record = Path(material_file).with_name('synthetic-reconciliation.json')
+        record.write_text(json.dumps(evidence))
+        yield {'operation': 'deliver', 'task_id': 1, 'agent_id': 'refund-reviewer',
+               'material_file': material_file, 'material_sha256': material_sha256, 'opinion': opinion,
+               'review_assessment': {'task_id': 1, 'material_sha256': material_sha256,
+                   'status': 'business_pending', 'reason': '账户字段、对账单主体和退款书签署待核',
+                   'rule_basis': '临时退款专项规则允许在完成适用核对后列出业务待核项',
+                   'evidence_files': [str(record)]}}
+        yield {'operation': 'preview', 'task_id': 1}
+        yield {'operation': 'finish'}
+
+    monkeypatch.setattr(sys, 'stdin', review_input(tmp_path, requests()))
+    assert cli.main(['--root', str(tmp_path), 'start', '--demo', '--workflow', workflow]) == 0
+    _, collected, dispatched, saved, preview = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert Path(collected['rule_file']).relative_to(collected['rules_root']).as_posix() == 'docs/agents/temporary-refund.md'
+    assert dispatched['status'] == 'reviewing'
+    assert preview['status'] == 'preview' and preview['opinion'] == opinion
+    assert json.loads(Path(saved['evidence_files'][0]).read_text()) == evidence
+    assert json.loads(Path(collected['material_file']).read_text())['dealer_finance_evidence'] == evidence
+    assert cli.main(['--root', str(tmp_path), 'show', '--task-id', '1', '--full']) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown['reviews'][0]['opinion'] == opinion
+    assert shown['submissions'] == []
 
 
 @pytest.mark.parametrize('arguments', [(), ('--agent-id', 'reviewer'),
@@ -301,14 +379,23 @@ def test_demo_runs_collect_preview_submit_and_postcheck(tmp_path, monkeypatch):
     try:
         started = json.loads(process.stdout.readline())
 
-        def invoke(*arguments):
+        def invoke(*arguments, code=0):
             result = subprocess.run(command(tmp_path, *arguments), cwd=PROJECT,
                                     capture_output=True, text=True, timeout=20)
-            assert result.returncode == 0, result.stdout + result.stderr
+            assert result.returncode == code, result.stdout + result.stderr
             return json.loads(result.stdout)
 
         task = review_cli(tmp_path, invoke, str(started['tasks'][0]['id']), 'travel-reviewer', started['tasks'][0]['workflow_key'])
+        def copy_args(task):
+            return ['copy-materials', '--run-id', started['run_id'], '--task-id', str(task['task_id']),
+                    '--material-sha256', task['material_sha256']]
+
         assert task['workflow_key'] == 'travel_expense'
+        assert invoke(*copy_args(task)[:-1], '0' * 64, code=1)['error'] == 'copy_material_binding_changed'
+        copied = invoke(*copy_args(task))
+        assert copied['status'] == 'copied' and invoke(*copy_args(task)) == copied
+        copy = Path(copied['directory'])
+        assert (copy / 'material.json').read_bytes() == Path(task['material_file']).read_bytes()
         material = json.loads(Path(task['material_file']).read_text())
         assert len(material['prepared']['images']) == 1
         assert material['resources'][0]['name'] == 'demo.pdf'
@@ -334,17 +421,43 @@ def test_demo_runs_collect_preview_submit_and_postcheck(tmp_path, monkeypatch):
             assert database.execute('SELECT COUNT(*) FROM submissions').fetchone()[0] == 0
         submitted = deliver_cli(tmp_path, invoke, str(task['task_id']), str(opinion) ,confirm_write=True)
         assert submitted['status'] == 'submitted'
+        assert (copy / 'material.json').is_file()
+        assert invoke('cleanup', '--finished-runtime')['status'] == 'deferred'
         assert invoke('postcheck', '--task-id', str(task['task_id']))['status'] == 'submitted'
+        retained = {}
         for queued in started['tasks'][1:]:
             workflow = queued['workflow_key']
             following = review_cli(tmp_path, invoke, str(queued['id']), workflow + '-reviewer', workflow)
             assert following['workflow_key'] == workflow
+            duplicate = Path(invoke(*copy_args(following))['directory'])
+            if not retained:
+                protected = duplicate / 'material.json'
+                protected.write_text('synthetic different bytes')
+                retained['frozen_bytes_differ'] = protected
+            else:
+                unregistered = duplicate.parent / 'unregistered'
+                unregistered.mkdir()
+                sentinel = unregistered / 'material.json'
+                sentinel.write_bytes((duplicate / 'material.json').read_bytes())
+                retained['copy_not_registered'] = unregistered
             assert deliver_cli(tmp_path, invoke, str(following['task_id']), str(opinion) ,confirm_write=True)['status'] == 'submitted'
         assert review_cli(tmp_path, invoke, '3', 'third', 'general_expense')['status'] == 'done'
-        process.stdin.write('{"operation":"finish"}\n')
-        process.stdin.flush()
+        finished = invoke('finish', '--run-id', started['run_id'], '--require-drained')
         process.wait(timeout=10)
         assert process.returncode == 0, process.stderr.read()
+        assert finished['status'] == 'closed' and finished['cleanup']['status'] == 'partial'
+        assert not copy.exists()
+        assert {item['reason']: tmp_path / item['path'] for item in finished['cleanup']['copy_cleanup']['unprocessed_copies']} == retained
+        assert all(path.exists() for path in retained.values())
+        status = invoke('status', '--run-id', started['run_id'], '--view', 'batch')
+        assert status['owner']['reachable'] is False and status['cleanup'] == finished['cleanup']
+        show = invoke('show', '--task-id', str(task['task_id']), '--full')
+        assert show['reviews'][0]['opinion'] == opinion.read_text() and len(show['submissions']) == 1
+        assert json.loads(show['submissions'][0]['result_json'])['postcheck_done_hit']
+        preview = invoke('cleanup', '--finished-runtime')
+        assert preview['files'] == 0 and len(preview['unprocessed_copies']) == 2
+        retained['frozen_bytes_differ'].write_bytes(Path(retained['copy_not_registered'], 'material.json').read_bytes())
+        assert invoke('cleanup', '--finished-runtime', '--execute', code=1)['files'] == 0
     finally:
         if process.poll() is None:
             process.kill()

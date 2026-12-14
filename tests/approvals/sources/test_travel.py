@@ -335,6 +335,11 @@ def browser_transport(monkeypatch):
                 raise playwright.sync_api.TimeoutError('synthetic navigation deadline')
             if failure == 'read':
                 raise RuntimeError('synthetic navigation failure')
+            for base_result in self.outcome.get('base_results', ()):
+                response = SimpleNamespace(url=POLICY.travel_origin + travel_browser.TRIP_BASE_API_PATH,
+                    status=200, json=lambda result=base_result: {'success': True, 'result': result})
+                for handler in self.handlers:
+                    handler(response)
             response = SimpleNamespace(url=POLICY.travel_origin + travel_browser.TRIP_EXPENSE_API_PATH,
                 status=200, json=lambda: {'success': True, 'result': self.outcome.get('expense_rows', [])})
             for handler in self.handlers:
@@ -426,8 +431,9 @@ def browser_transport(monkeypatch):
     return transport
 
 
-def collect_travel(count='0'):
-    return travel_source.collect_evidence(
+def collect_travel(count='0', *, include_travel_order_invoices=False):
+    source = travel_orders.TravelSource(POLICY, include_travel_order_invoices=include_travel_order_invoices)
+    return source.collect_evidence(
         {'flow_key': 'travel_expense'},
         {'workflowMainTableInfo': {'requestRecords': [{'workflowRequestTableFields': [
             {'fieldName': 'lcbh', 'fieldShowName': '流程编号', 'fieldShowValue': 'SYNTHETIC-TRAVEL'},
@@ -903,6 +909,9 @@ def test_collection_preserves_each_hotels_read_and_stay_date_semantics(collected
             amount, = [fact for fact in facts if fact['name'] == '财务审批补助金额']
             assert amount['source_endpoint'] == '/fcecf/fcc/pcapi/COMM_B2G_LoadBxdBaseInfoDetails'
             assert amount['source_json_path'] == 'result.fkBxdKzb.cwspbzje'
+            assert {fact['subject_ref'] for fact in facts if fact['name'] == '胜意线上免票订单'} == {
+                'travel_expense:expense-1', 'travel_expense:expense-2',
+            }
         details = [json.loads(fact['value']) for fact in facts if fact['name'] == '商旅住宿订单详情']
         assert [detail['order_no'] for detail in details] == ['hotel-1', 'hotel-2']
         for detail in details:

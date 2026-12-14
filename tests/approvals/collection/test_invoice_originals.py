@@ -50,7 +50,7 @@ def original_transport(monkeypatch, tmp_path):
     state = SimpleNamespace(
         client=client, workflow=workflow, initialized=False, requests=[], actor='77', account_data=None,
         main_file='202', still_denied=False, pdf=document.tobytes(), cloud_pdf=None,
-        after_cloud_download=None, cloud_failure=None, cloud_headers={}, content_type='application/pdf',
+        after_native_download=None, after_cloud_download=None, cloud_failure=None, cloud_headers={}, content_type='application/pdf',
         detail={'id': '9001', 'fid': '9001', 'number': NUMBER,
                 'flist': [{'id': '8001', 'type': 'pdf', 'size': 0, 'del': 0}],
                 'modify_info': {'pdf': '8001', 'furl': '8001'},
@@ -112,6 +112,8 @@ def original_transport(monkeypatch, tmp_path):
             assert params == {'fileid': ['202']}
             if not state.initialized or state.still_denied:
                 return Response(b'<html>permission denied</html>', 'https://oa.example.test/notice/noright.jsp')
+            if state.after_native_download:
+                state.after_native_download()
             return Response(state.pdf, request.full_url)
         return Response(json.dumps(body).encode(), request.full_url)
 
@@ -124,6 +126,40 @@ def collect_original(state, tmp_path):
     return collect_case('101', oa_api=state.client, configs=[state.client.config],
                         allow_browser_download=True, attachment_root=tmp_path / 'attachments',
                         prepared_root=tmp_path / 'prepared', source_policy=POLICY)
+
+@pytest.mark.parametrize('fid', ['9001', None, '9999'])
+def test_numberless_pdf_requires_the_same_oa_and_cloud_record(original_transport, tmp_path, fid):
+    state = original_transport
+    state.client.rows[0][0]['fieldShowValue'] = '9001'
+    state.detail.update(number='', fid=fid)
+    state.detail['modify_info']['fileType'] = '2'
+
+    material = collect_original(state, tmp_path)
+    invoice = material['invoice_evidence']['invoices'][0]
+    assert invoice['invoice_no'] == ''
+    assert invoice['oa_display_record_id'] == '9001'
+    assert invoice['fields']['invoice_number'] == {'value': '', 'read_status': 'not_provided'}
+    if fid == '9001':
+        assert invoice['body_read_status'] == 'content_read'
+        assert invoice['files'][0]['resource_id'] == '202'
+    else:
+        assert invoice['body_read_status'] == 'not_read'
+        assert not any(path.endswith('FileDownload') for path, _, _ in state.requests)
+
+
+def test_numberless_pdf_rechecks_native_document_after_download(original_transport, tmp_path):
+    state = original_transport
+    state.client.rows[0][0]['fieldShowValue'] = '9001'
+    state.detail['number'] = ''
+    state.detail['modify_info']['fileType'] = '2'
+    state.initialized = True
+    state.after_native_download = lambda: setattr(state, 'main_file', '999')
+
+    with pytest.raises(RuntimeError, match='^resource_ownership_untrusted$'):
+        collect_original(state, tmp_path)
+    assert any(path.endswith('FileDownload') for path, _, _ in state.requests)
+    assert not (tmp_path / 'prepared').exists()
+
 
 def test_collect_reads_linked_original_body_via_native_context(original_transport, tmp_path):
     state = original_transport

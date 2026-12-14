@@ -88,10 +88,13 @@ def test_cloud_invoice_number_conflict_never_reaches_trusted_material(cloud_http
 
 
 def test_each_invoice_preserves_exact_multiple_row_binding_and_partial_fields(cloud_http):
+    cloud_http['101']['ext'] = json.dumps({'products': [
+        {'name': '示例商品'}, {'name': None}, {'name': '示例服务'},
+    ]})
     cloud_http['202'] = {'number': '00000000000000000202', 'comm_info': {
         'pro': {'cname': '增值税普通发票'},
         'price': {'total': '74.00'},
-    }}
+    }, 'ext': json.dumps({'content': '示例商品', 'products': []})}
     material = collect(InvoiceApi(rows=[
         [linked_field()], [linked_field()],
         [linked_field('202', '00000000000000000202')],
@@ -106,6 +109,10 @@ def test_each_invoice_preserves_exact_multiple_row_binding_and_partial_fields(cl
     assert entries[1]['fields']['buyer']['read_status'] == 'not_provided'
     assert entries[1]['file_records_status'] == 'not_provided'
     assert entries[1]['body_read_status'] == 'not_read'
+    assert entries[0]['consumption'] == {'read_status': 'partial_read', 'summary': '', 'items': [
+        {'source_row': 1, 'name': '示例商品'}, {'source_row': 3, 'name': '示例服务'},
+    ]}
+    assert entries[1]['consumption'] == {'read_status': 'partial_read', 'summary': '示例商品', 'items': []}
     facts = {(fact['name'], fact['subject_ref']): fact['value'] for fact in material['authority_facts']}
     assert facts[('发票价税合计', NUMBER)] == '43.00'
     assert facts[('发票价税合计', '00000000000000000202')] == '74.00'
@@ -124,6 +131,11 @@ def test_each_invoice_preserves_exact_multiple_row_binding_and_partial_fields(cl
 def test_six_finance_collectors_preserve_same_invoice_coverage(config, monkeypatch, cloud_http):
     from apps.oa.approvals.sources import travel as travel_orders
 
+    cloud_http['101']['ext'] = json.dumps({
+        'content': '示例商品',
+        'products': [{'name': ' 示例商品 ', 'amount': '45'}, {'name': '示例商品', 'amount': '-2'}],
+        'issuer': 'private-invoice-payload',
+    })
     api = InvoiceApi(config=config)
     if config['flow_key'] == 'travel_expense':
         original = api.request_context
@@ -145,8 +157,13 @@ def test_six_finance_collectors_preserve_same_invoice_coverage(config, monkeypat
         }])
     material = collect_case('synthetic-request', oa_api=api, configs=[config],
                             allow_browser_download=config['flow_key'] == 'travel_expense', source_policy=POLICY)
-    assert material['invoice_evidence']['invoices'][0]['fields']['total']['value'] == '43.00'
-    assert material['invoice_evidence']['invoices'][0]['fields']['seller']['read_status'] == 'not_provided'
+    invoice = material['invoice_evidence']['invoices'][0]
+    assert invoice['fields']['total']['value'] == '43.00'
+    assert invoice['fields']['seller']['read_status'] == 'not_provided'
+    assert invoice['consumption'] == {'read_status': 'content_read', 'summary': '示例商品', 'items': [
+        {'source_row': 1, 'name': '示例商品'}, {'source_row': 2, 'name': '示例商品'},
+    ]}
+    assert 'private-invoice-payload' not in json.dumps(material)
     assert any(fact['name'] == '发票价税合计' and fact['value'] == '43.00'
                for fact in material['authority_facts'])
 
@@ -173,3 +190,11 @@ def test_cloud_number_missing_does_not_replace_oa_link_with_inferred_fact(cloud_
     assert entry['invoice_no'] == NUMBER
     assert entry['fields']['invoice_number'] == {'value': '', 'read_status': 'not_provided'}
     assert entry['fields']['total'] == {'value': '43.00', 'read_status': 'present'}
+
+
+@pytest.mark.parametrize(('extension', 'status'), [(None, 'not_provided'), ('{invalid', 'unresolved')])
+def test_missing_or_malformed_consumption_keeps_invoice_identity(extension, status, cloud_http):
+    cloud_http['101']['ext'] = extension
+    invoice = collect()['invoice_evidence']['invoices'][0]
+    assert invoice['invoice_no'] == NUMBER
+    assert invoice['consumption'] == {'read_status': status, 'summary': '', 'items': []}

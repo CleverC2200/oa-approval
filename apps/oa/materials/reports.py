@@ -32,6 +32,7 @@ class RecognitionRecord(TypedDict):
     failure_stage: NotRequired[Literal['selection_validation']]
     failed_part: NotRequired[dict[str, Any]]
     failed_response: NotRequired[dict[str, Any]]
+    request_failures: NotRequired[list[dict[str, Any]]]
     observations_file: NotRequired[str]
 
 
@@ -47,6 +48,7 @@ class ProgressSummary(TypedDict):
     error_code: NotRequired[str]
     failure_stage: NotRequired[Literal['selection_validation']]
     failed_part: NotRequired[dict[str, Any]]
+    last_request_failure: NotRequired[dict[str, Any]]
 
 
 def parse_report(raw: bytes) -> RecognitionRecord:
@@ -74,6 +76,10 @@ def summarize(report: Mapping[str, Any], report_file: Path) -> ProgressSummary:
         names = ('part_id', 'kind', 'resource_id', 'prepared_resource_id', 'page_number', 'evidence_ref',
                  'failed_tile_box', 'region', 'rotate', 'source_image_size')
         summary['failed_part'] = {name: report['failed_part'][name] for name in names if name in report['failed_part']}
+    if report.get('request_failures'):
+        last = report['request_failures'][-1]
+        summary['last_request_failure'] = {name: last[name] for name in (
+            'part_id', 'attempt', 'reason', 'http_status', 'box') if name in last}
     return summary
 
 
@@ -135,6 +141,15 @@ def _validate(report: dict) -> None:
     for name in ('reason', 'error_code'):
         if name in report and not isinstance(report[name], str):
             raise ValueError
+    failures = report.get('request_failures', [])
+    if not isinstance(failures, list) or any(
+            not isinstance(item, dict) or any(not isinstance(item.get(key), str)
+                                             for key in ('part_id', 'reason', 'error_code'))
+            or type(item.get('attempt')) is not int or item['attempt'] not in {1, 2}
+            or ('http_status' in item and type(item['http_status']) is not int)
+            or ('box' in item and not _box(item['box']))
+            for item in failures):
+        raise ValueError
     if 'failure_stage' in report and (
             report['failure_stage'] != 'selection_validation' or report['status'] != 'failed'
             or report.get('error_code') != 'attachment_region_out_of_bounds' or report['parts']):

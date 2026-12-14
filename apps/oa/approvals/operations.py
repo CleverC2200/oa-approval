@@ -16,7 +16,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from apps.oa.approvals.collection import cache as attachment_cache
-from apps.oa.approvals import attachment_exception, finance_precheck, flows, receipts, retention
+from apps.oa.approvals import attachment_exception, auth_diagnostics, auth_recovery, batch_materials, finance_precheck, flows, receipts, retention
 
 from apps.oa.approvals import overseas as business
 from apps.oa.approvals.collection.overseas import snapshot as overseas_snapshot
@@ -106,8 +106,11 @@ class Approval:
         self.configs = self.configs if self.configs is not None else flow.load_all_configs()
         return api.build_api(self.configs[0],source_policy=self.source_policy)
 
+    @auth_diagnostics.observed
     def pending(self, workflows=None, batch_size=None, request_ids=None, continue_from=None, retry_failed=False, retry_reviewed=False,
-                recovery_request_ids=None, review_slots=None, hourly=False):
+                recovery_request_ids=None, review_slots=None, hourly=False, recover_auth_workflows=None):
+        if recover_auth_workflows and (not hourly or not isinstance(recover_auth_workflows, list)):
+            raise ValueError('hourly_auth_recovery_required')
         if review_slots is not None and (type(review_slots) is not int or review_slots not in REVIEW_SLOT_OPTIONS):
             raise ValueError('review_slots_invalid')
         if recovery_request_ids is not None and (not isinstance(recovery_request_ids, list)
@@ -120,8 +123,6 @@ class Approval:
             workflows, batch_size, request_ids = (continuation[key] for key in ('workflows', 'batch_size', 'request_ids'))
             if review_slots is None:
                 review_slots = continuation.get('review_slots')
-            recovery_request_ids = list(dict.fromkeys([*(continuation.get('recovery_request_ids') or []),
-                                                      *(recovery_request_ids or [])])) or None
         if retry_failed and not request_ids:
             raise ValueError("retry_failed_requires_request_ids")
         if retry_reviewed and not request_ids:
@@ -149,10 +150,11 @@ class Approval:
                 continue
             item["workflow_key"] = key
             rows.append(item)
+        finished_runtime = batch_materials.cleanup(self.store, execute=True)
         run = self.store.start_run(rows,batch_size=batch_size, continue_from=continue_from, retry_failed=retry_failed,
                                   retry_reviewed=retry_reviewed,
                                   recovery_request_ids=recovery_request_ids,
-                                  pending_count=len(pending_rows), hourly=hourly,
+                                  pending_count=len(pending_rows), hourly=hourly, recover_auth_workflows=recover_auth_workflows,
                                   selection={'workflows':workflows, 'batch_size':batch_size, 'request_ids':request_ids,
                                              'recovery_request_ids':recovery_request_ids,
                                              'review_slots': REVIEW_SLOTS if review_slots is None else review_slots})
@@ -160,22 +162,30 @@ class Approval:
         result = {"run_id":run,"tasks":self.store.tasks(run)}
         if cleanup["status"] != "completed":
             result["cleanup"] = cleanup
+        if finished_runtime['unprocessed_copies']:
+            result['copy_cleanup'] = finished_runtime
         if batch_size is not None:
             result["batch"] = json.loads(self.store.run(run)["summary_json"])["batch"]
         return result
 
+    @auth_diagnostics.observed
     def collect(self, run_id, *, expected_task_id=None, travel_read_exception=None,
-                attachment_read_exception=None):
+                attachment_read_exception=None, include_travel_order_invoices=False):
         from apps.oa.approvals import travel_exception
         from apps.oa.approvals.collection import invoice_originals
         from apps.oa.approvals.collection.case import CollectionFailure
 
         def authorize(task):
+            if type(include_travel_order_invoices) is not bool:
+                raise ValueError('travel_order_invoice_selection_invalid')
+            if include_travel_order_invoices and task['workflow_key'] != 'travel_expense':
+                raise ValueError('travel_order_invoices_require_travel_expense')
             return {
                 'travel_read_exception': travel_exception.for_task(task, travel_read_exception),
                 'attachment_read_exception': attachment_exception.validate(
                     attachment_read_exception, task['request_id'], task['workflow_key'])
                 if attachment_read_exception is not None else None,
+                'include_travel_order_invoices': True if include_travel_order_invoices else None,
             }
 
         decision = self.store.claim(run_id,expected_task_id=expected_task_id,
@@ -187,7 +197,7 @@ class Approval:
         directory = self.root / "materials" / str(task["id"]) / uuid4().hex
         directory.mkdir(parents=True)
         try:
-            with attachment_cache.runtime_root(self.root):
+            with attachment_cache.runtime_root(self.root, fresh=decision.get("fresh_collection", False)):
                 if task["workflow_key"] == "overseas_invoice":
                     from apps.oa.approvals.collection import overseas
                     material = overseas.collect(self._api(),task["request_id"],directory,source_policy=self.source_policy)
@@ -213,6 +223,8 @@ class Approval:
             material_file.write_text(encoded(material),encoding="utf-8")
             files = material_paths(material) | {material_file} | {path for path in (directory / "rules").rglob("*") if path.is_file()}
             frozen = {str(path):file_digest(path) for path in files}
+            if task['auth_recovery_run_id'] == run_id:
+                auth_recovery.verify_collection(self.store, task, material_file, frozen)
             missing = invoice_originals.readiness_diagnostics(material)
             incomplete = CollectionFailure('invoice_original_coverage_incomplete', diagnostics=missing) if missing else None
             if 'dealer_finance_evidence' in material:
@@ -228,7 +240,8 @@ class Approval:
             )
         except Exception as error:
             code, report = self._write_collection_diagnostics(task, directory, error)
-            if report is not None and isinstance(error, CollectionFailure) and error.source_unavailable:
+            if (report is not None and isinstance(error, CollectionFailure) and error.source_unavailable
+                    and task['auth_recovery_run_id'] != run_id):
                 pause = self.store.pause_invoice_title_source(run_id, task['id'], report)
                 return {'run_id': run_id, 'task_id': task['id'], 'status': 'waiting',
                         'reason': 'source_unavailable', 'source_pause': pause}
@@ -333,7 +346,8 @@ class Approval:
         assessment = validate_assessment(task, review_assessment)
         if material.get('travel_read_exception') and assessment['status'] == 'complete':
             raise ValueError('travel_exception_requires_business_pending')
-        if material.get('attachment_read_exception') and assessment['status'] == 'complete':
+        tpm_attachment_scope = material.get('attachment_read_exception') if task['workflow_key'] == 'tpm_small_marketing_fee' else None
+        if tpm_attachment_scope and assessment['status'] == 'complete':
             raise ValueError('attachment_exception_requires_business_pending')
         if assessment['status'] not in {'complete', 'business_pending'}:
             self.store.assess_review(task, assessment)
@@ -347,8 +361,8 @@ class Approval:
             opinion = business.build_plan(material, recognition)['remark']
         if not isinstance(opinion, str) or not opinion.strip():
             raise ValueError('opinion_required')
-        if scope := material.get('attachment_read_exception'):
-            disclosure = f"附件 {scope['resource_id']} 未读取"
+        if tpm_attachment_scope:
+            disclosure = f"附件 {tpm_attachment_scope['resource_id']} 未读取"
             if not any('附件完整性' in line and disclosure in line for line in opinion.splitlines()):
                 raise ValueError('attachment_exception_opinion_missing_resource')
         if task['workflow_key'] == 'travel_expense':
@@ -383,8 +397,9 @@ class Approval:
         return {'task_id': task_id, 'status': 'reviewed', 'review_id': review['id'],
                 'evidence_files': json.loads(review['delivery_json'])['assessment']['evidence_files']}
 
+    @auth_diagnostics.observed
     def submit(self, task_id, *, confirm_write=False, allow_overseas=False, run_id=None):
-        with self._writer_lock():
+        with self._writer_lock(), auth_recovery.record_prewrite(self.store, task_id, confirm_write):
             task = self.store.get_task(task_id)
             if run_id is not None and task['last_run_id'] != run_id:
                 raise ValueError('task_run_mismatch')
@@ -443,16 +458,19 @@ class Approval:
                 writer = build_writer_api(source_policy=self.source_policy)
             if delivery is not None and delivery['action'] == 'transfer':
                 delivery = writer.prepare_transfer(task['request_id'], delivery)
+            if task['auth_recovery_run_id'] == task['last_run_id']:
+                auth_recovery.verify_target(self._api(), task, material, matches[0])
+            if plan is not None:
+                if self.api is None and self.writer is None:
+                    from apps.oa.approvals.sources.overseas import build_api
+                    read_api = write_api = build_api(source_policy=self.source_policy)
+                else:
+                    read_api = self._api()
+                    write_api = self.writer if self.writer is not None else self.api
             submission = self.store.begin_submission(task_id,review["id"],
                 result={'delivery': delivery} if delivery is not None else None)
             try:
                 if plan is not None:
-                    if self.api is None and self.writer is None:
-                        from apps.oa.approvals.sources.overseas import build_api
-                        read_api = write_api = build_api(source_policy=self.source_policy)
-                    else:
-                        read_api = self._api()
-                        write_api = self.writer if self.writer is not None else self.api
                     result = submit_overseas(read_api,write_api,task["request_id"],material,plan,origins=self.source_policy.attachments)
                 elif delivery is not None and delivery['action'] == 'transfer':
                     result = writer.transfer_and_verify(task['request_id'], opinion, delivery)
@@ -469,11 +487,12 @@ class Approval:
             if delivery is not None:
                 result['delivery'] = delivery
             status = receipts.submission_status(result)
-            self.store.finish_submission(submission,status,result)
+            self.store.finish_submission(submission, status, result | auth_diagnostics.receipt())
             if status == "submitted":
                 result["cleanup"] = retention.cleanup(self.store, execute=True, task_id=task_id)
             return {"task_id":task_id,"review_id":review["id"],"status":status,**result}
 
+    @auth_diagnostics.observed
     def postcheck(self, task_id, *, confirmation_note=None, expected_submission_id=None):
         if confirmation_note is not None and (not isinstance(confirmation_note, str) or not confirmation_note.strip()):
             raise ValueError('confirmation_note_required')
@@ -500,7 +519,7 @@ class Approval:
                 result = verify(self._api(), task['request_id'], sent_review['opinion'],
                     submission['started_at'], delivery)
                 status = receipts.submission_status(result)
-                self.store.finish_submission(submission['id'], status, result)
+                self.store.finish_submission(submission['id'], status, result | auth_diagnostics.receipt())
                 if status == 'submitted':
                     result['cleanup'] = retention.cleanup(self.store, execute=True, task_id=task_id)
                 return {'task_id': task_id, 'status': status, **result}
@@ -550,7 +569,7 @@ class Approval:
                 if status == 'unknown':
                     result.update({key: original_result[key] for key in ('failure_code', 'response_code')
                                    if key in original_result})
-            self.store.finish_submission(submission["id"],status,result)
+            self.store.finish_submission(submission["id"], status, result | auth_diagnostics.receipt())
             if status == "submitted":
                 result["cleanup"] = retention.cleanup(self.store, execute=True, task_id=task_id)
             return {"task_id":task_id,"status":status,**result}
@@ -564,4 +583,17 @@ class Approval:
     def close(self, run_id, *, handoff=False, stop=None):
         result = self.store.close(run_id, handoff=handoff, stop=stop)
         cleanup = retention.cleanup(self.store, execute=True, closed_run_id=run_id)
-        return {**result, 'cleanup': cleanup}
+        return {**result, 'cleanup': self.cleanup_finished_materials(run_id, cleanup)}
+
+    def cleanup_finished_materials(self, run_id, cleanup, *, only_copies=False):
+        finished_runtime = batch_materials.cleanup(self.store, execute=True, run_id=run_id, only_copies=only_copies)
+        if finished_runtime['collection_tasks'] or finished_runtime['blocked']:
+            cleanup['collection_cleanup'] = finished_runtime
+        if finished_runtime['batch_copies'] or finished_runtime['unprocessed_copies']:
+            cleanup['copy_cleanup'] = finished_runtime
+        if 'collection_cleanup' in cleanup or 'copy_cleanup' in cleanup:
+            if cleanup['status'] == 'completed' and finished_runtime['status'] in {'partial', 'deferred'}:
+                cleanup['status'] = finished_runtime['status']
+            with self.store.connection:
+                self.store.record_cleanup(run_id, cleanup)
+        return cleanup

@@ -8,13 +8,16 @@ from apps.oa.approvals import store
 from apps.oa.approvals.client import query
 from apps.oa.approvals.collection import case
 from apps.oa.approvals.operations import Approval
-from apps.oa.approvals.sources import invoice_titles
+from apps.oa.approvals.sources import invoice_titles, official_sql
 from apps.oa.approvals.sources.travel_evidence import TravelEvidence
 from tests.approvals.collection.test_case import FLOW_CONFIGS, RecordedOaApi
+from tests.approvals.collection.test_empty_attachments import EmptyOaApi
 from tests.approvals.collection.test_invoice_coverage import cloud_http
 from tests.approvals.invoice_fakes import InvoiceApi, linked_field
 from tests.approvals.invoice_title_fakes import InvoiceTitleTransport, Response
+from tests.approvals.review_fixtures import collect_for_review, completed_review, deliver_and_submit
 from tests.approvals.source_fakes import POLICY
+from tests.approvals.test_operations import FakeOA
 
 
 @pytest.fixture
@@ -98,6 +101,41 @@ def test_hourly_source_pause_keeps_batch_scope_and_resumes_original_fifo(source_
     assert sum(request.data is None for request in requests) == 4
     assert collected == ['1', '3', '1', '2']
     assert app.store.get_task(4)['status'] == 'queued'
+
+
+def test_closed_batch_keeps_source_pause_evidence_after_verified_submission(source_pause, monkeypatch):
+    app, rows, _collected, clock, _requests, _failed_reads = source_pause
+    rows.append({'request_id': '1', 'received_at': '2026-12-01 08:00:01',
+                 'workflow_key': 'general_expense', 'operator_id': 'tester'})
+    monkeypatch.setattr(app.api, 'request_context', EmptyOaApi().request_context)
+    monkeypatch.setattr(official_sql, '_query_rows', lambda *_args, **_kwargs: [
+        {'requestid': '1', 'detail_id': '7', 'scfj': None, 'fj': None, 'glfp': None},
+    ])
+    app.writer = FakeOA()
+    run = app.pending(hourly=True)['run_id']
+    pause = app.collect(run, expected_task_id=1)
+    assert pause['reason'] == 'source_unavailable'
+
+    clock[0] += timedelta(minutes=1)
+    prepared = collect_for_review(app, run, expected_task_id=1, agent_id='agent-a',
+                                  agent_workflow_key='general_expense')
+    assert prepared['status'] == 'reviewing'
+    submission = deliver_and_submit(app, 1, opinion='Synthetic fixture', confirm_write=True,
+                                    review_assessment=completed_review(app, 1))
+    assert submission['status'] == 'submitted'
+    assert app.close(run)['status'] == 'closed'
+
+    status = query(app.root, 'status', run_id=run, view='batch')
+    assert status['execution']['status'] == 'success'
+    assert status['execution']['verified_count'] == 1
+    assert status['source_pause']['recovered_at'] == clock[0].isoformat()
+    evidence = status['source_pause']['diagnostics_file']
+    assert evidence == pause['source_pause']['diagnostics_file']
+    diagnostics = json.loads(Path(evidence).read_text())['diagnostics']
+    assert [(entry['reason'], entry['source_check']) for entry in diagnostics] == [
+        ('session_missing', 1), ('session_missing', 2),
+    ]
+    assert not Path(prepared['material_file']).exists()
 
 
 def test_all_source_waiting_can_close_and_continue_without_burning_a_candidate(source_pause):

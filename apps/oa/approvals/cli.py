@@ -26,7 +26,10 @@ def main(argv=None):
     prediction.add_argument('--format', choices=['text', 'json'], default='text')
     cleanup = commands.add_parser('cleanup', help='预览已核实提交的历史材料清理；--execute 执行')
     cleanup.add_argument('--execute', action='store_true')
-    history = commands.add_parser('anomaly-archive-plan', help='用已核验的历史清单预览异常定时对话归档')
+    cleanup.add_argument('--finished-runtime', action='store_true', help='清理已关闭轮次的采集失败材料和批次副本')
+    cleanup.add_argument('--batch-directory', type=Path, help='与 --finished-runtime 合用，限定本轮证据目录')
+    history = commands.add_parser('chat-archive-plan', aliases=['anomaly-archive-plan'],
+                                  help='用已核验的历史清单预览定时聊天归档')
     history.add_argument('--history-file', type=Path, required=True)
     history.add_argument('--current-thread-id', required=True)
     pending = commands.add_parser('start', aliases=['pending'], help='重新拉取待办并保持前台owner；EOF或finish安全结束')
@@ -38,6 +41,7 @@ def main(argv=None):
     pending.add_argument('--full', action='store_true', help='返回全部待办完整数据，忽略 --limit')
     pending.add_argument('--demo', action='store_true', help='仅使用合成 OA 与本地附件，不访问网络')
     pending.add_argument('--hourly', action='store_true', help='按小时调度保护检查启动，仅限固定小时账本或隔离 demo')
+    pending.add_argument('--recover-auth-workflow', action='append', help='仅小时轮，按当前自动恢复及写入授权指定流程，可重复')
     pending.add_argument('--stopped-run-file', type=Path, help='精确旧轮及退出核对证据，仅与 --hourly 使用')
     pending.add_argument('--continue-from', help='仅消费指定已关闭轮次的接续，保留流程范围与链内已处理身份')
     pending.add_argument('--retry-failed', choices=['YES'], help='仅按本次明确授权重试 --request-id 指定的失败投递；小时任务默认排除历史失败')
@@ -59,8 +63,14 @@ def main(argv=None):
     finish.add_argument('--collection-stopped-note', help='仅与 --orphaned 使用，记录本次人工确认采集进程已停止的授权及核对依据')
     collect = commands.add_parser('collect', help='独立准备当前FIFO的一单，不占审核名额')
     collect.add_argument('--expected-task-id', type=int, required=True)
+    collect.add_argument('--include-travel-order-invoices', action='store_true',
+                         help='仅对本次明确指定的差旅任务额外采集胜意线上火车订单发票')
     collect.add_argument('--travel-read-exception-file', type=Path, help='本单独立授权的商旅受限读取记录')
-    collect.add_argument('--attachment-read-exception-file', type=Path, help='本次独立授权跳过一份 TPM 附件的记录')
+    collect.add_argument('--attachment-read-exception-file', type=Path, help='本次授权跳过指定 TPM 附件或小额市场费签核附件的记录')
+    copy_materials = commands.add_parser('copy-materials', help='把本轮冻结材料复制到随审批回收的私有目录')
+    copy_materials.add_argument('--run-id', required=True)
+    copy_materials.add_argument('--task-id', type=int, required=True)
+    copy_materials.add_argument('--material-sha256', required=True)
     dispatch_review = commands.add_parser('dispatch-review', help='将完整待审材料派发给当前真实审核Agent')
     dispatch_review.add_argument('--expected-task-id', type=int, required=True)
     dispatch_review.add_argument('--agent-id', required=True)
@@ -105,10 +115,12 @@ def main(argv=None):
     if args.operation == 'finish' and args.collection_stopped_note is not None and (
             not args.orphaned or not args.collection_stopped_note.strip()):
         parser.error('--collection-stopped-note requires --orphaned and a nonempty confirmation')
+    if args.operation in {'pending', 'start'} and args.recover_auth_workflow and not args.hourly:
+        parser.error('--recover-auth-workflow requires --hourly')
     if args.operation in {'pending', 'start'} and args.stopped_run_file and (not args.hourly or args.continue_from):
         parser.error('--stopped-run-file requires --hourly and cannot replace a continuation')
     if args.operation in {'pending', 'start'} and args.hourly and (args.retry_failed or args.retry_reviewed):
-        parser.error('--hourly supports only the scoped --recover-request-id recovery')
+        parser.error('--hourly requires scoped recovery, use --recover-request-id or --recover-auth-workflow')
     if args.operation in {'pending', 'start'} and args.retry_failed and (not args.request_id or args.continue_from):
         parser.error('--retry-failed YES requires --request-id and cannot change a continuation')
     if args.operation in {'pending', 'start'} and args.retry_reviewed and (not args.request_id or args.continue_from):
@@ -129,24 +141,26 @@ def main(argv=None):
         parser.error('--review-file cannot change a closed review')
     root = args.root.expanduser().resolve()
     try:
-        if args.operation == 'anomaly-archive-plan':
-            from apps.oa.approvals.chat_history import anomaly_archive_plan
+        if args.operation in {'chat-archive-plan', 'anomaly-archive-plan'}:
+            from apps.oa.approvals.chat_history import chat_archive_plan
 
-            emit(anomaly_archive_plan(json.loads(args.history_file.read_text()), args.current_thread_id))
+            emit(chat_archive_plan(json.loads(args.history_file.read_text()), args.current_thread_id))
             return 0
         if args.operation == 'predict':
-            from apps.oa.approvals.sources.prediction import predict, render_text
+            from apps.oa.approvals import auth_diagnostics
             from apps.oa.approvals.sources import auth
+            from apps.oa.approvals.sources.prediction import predict, render_text
 
-            result = predict(args.request_id, oa_origin=auth.env('OA_BASE_URL'),
-                             timeout=args.timeout, refresh=args.refresh)
+            with auth_diagnostics.capture(root, 'predict'):
+                result = predict(args.request_id, oa_origin=auth.env('OA_BASE_URL'),
+                                 timeout=args.timeout, refresh=args.refresh) | auth_diagnostics.receipt()
             if args.format == 'json':
                 emit(result)
             else:
                 print(render_text(result), flush=True)
             return 0 if result['complete'] else 1
         if args.operation == 'cleanup':
-            from apps.oa.approvals import retention
+            from apps.oa.approvals import batch_materials, retention
             from apps.oa.approvals.owner import round_lock
             from apps.oa.approvals.store import Store
             from apps.oa.runtime.paths import PROJECT_ROOT
@@ -156,11 +170,17 @@ def main(argv=None):
                 return 0
             from contextlib import nullcontext
 
-            lock = round_lock(root, shared_root=PROJECT_ROOT / 'runtime') if args.execute else nullcontext()
+            if args.batch_directory is not None and not args.finished_runtime:
+                parser.error('--batch-directory requires --finished-runtime')
+            shared = root.parent if args.finished_runtime and root.name == 'hourly-preaudit' else PROJECT_ROOT / 'runtime'
+            lock = round_lock(root, shared_root=shared) if args.execute else nullcontext()
             with lock:
                 store = Store(root / 'approval.sqlite3', read_only=not args.execute)
                 try:
-                    result = retention.cleanup(store, execute=args.execute, history=True)
+                    if args.finished_runtime:
+                        result = batch_materials.cleanup(store, execute=args.execute, history=True, batch=args.batch_directory)
+                    else:
+                        result = retention.cleanup(store, execute=args.execute, history=True)
                     emit(result)
                 finally:
                     store.connection.close()
@@ -173,7 +193,8 @@ def main(argv=None):
                              batch_size=args.batch_size, request_ids=args.request_id, continue_from=args.continue_from,
                              retry_failed=args.retry_failed == 'YES', retry_reviewed=args.retry_reviewed == 'YES',
                              recovery_request_ids=args.recover_request_id, review_slots=args.review_slots,
-                             hourly=args.hourly, stopped_run_file=args.stopped_run_file)
+                             hourly=args.hourly, stopped_run_file=args.stopped_run_file,
+                             recover_auth_workflows=args.recover_auth_workflow)
             except BlockingIOError:
                 emit({'status': 'already_running'})
                 return 0
@@ -195,6 +216,8 @@ def main(argv=None):
         request = {'operation': args.operation}
         if args.operation == 'collect':
             request['expected_task_id'] = args.expected_task_id
+            if args.include_travel_order_invoices:
+                request['include_travel_order_invoices'] = True
             if args.travel_read_exception_file:
                 request['travel_read_exception'] = json.loads(args.travel_read_exception_file.read_text())
             if args.attachment_read_exception_file:
@@ -213,6 +236,8 @@ def main(argv=None):
             request['stop'] = json.loads(args.stop_file.read_text()) if args.stop_file else None
         else:
             request['task_id'] = args.task_id
+        if args.operation == 'copy-materials':
+            request.update(run_id=args.run_id, material_sha256=args.material_sha256)
         if args.operation == 'deliver':
             request.update(agent_id=args.agent_id, material_file=args.material_file, material_sha256=args.material_sha256,
                            opinion=args.opinion_file.read_text() if args.opinion_file else None,

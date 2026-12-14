@@ -56,6 +56,25 @@ def test_recovery_candidates_never_automatically_resend_an_attempted_submission(
     assert len(app.store.details(task['id'])['submissions']) == 1
 
 
+def test_scope_exclusion_remains_visible_without_automatic_recovery(tmp_path):
+    from apps.oa.approvals.client import query
+
+    app = create_demo(tmp_path)
+    run = app.pending(workflows=['general_expense'], batch_size=1)
+    task = run['tasks'][0]
+    collect_for_review(app, run['run_id'], agent_id='reviewer', expected_task_id=task['id'],
+                       agent_workflow_key=task['workflow_key'])
+    app.fail(run['run_id'], task['id'], 'scope_excluded_meeting_expense')
+    app.close(run['run_id'])
+
+    next_run = app.pending(workflows=['general_expense'], batch_size=1, hourly=True)
+    public = query(tmp_path, 'status', run_id=next_run['run_id'], view='batch')
+    assert public['recovery_candidates'] == []
+    assert [(item['task_id'], item['reason']) for item in public['isolated_failures']['items']] == [
+        (task['id'], 'scope_excluded_meeting_expense')]
+    assert app.api.handled == []
+
+
 def test_status_exposes_version_bound_read_progress_without_completing_review(tmp_path):
     from apps.oa.approvals.client import query
     from apps.oa.materials.read import read_page
@@ -832,6 +851,27 @@ def test_travel_exception_identity_rejected_before_claim(tmp_path):
     app.store.connection.close()
 
 
+def test_travel_order_invoice_cli_requires_an_explicit_travel_task(tmp_path, monkeypatch):
+    from apps.oa.approvals import cli, owner
+
+    app = create_demo(tmp_path)
+    started = app.pending(workflows=['general_expense'])
+    task_id = started['tasks'][0]['id']
+    requests = []
+    monkeypatch.setattr(cli, 'send', lambda _, request: requests.append(request) or {'status': 'queued'})
+    args = ['--root', str(tmp_path), 'collect', '--expected-task-id', str(task_id)]
+    assert cli.main(args) == 0
+    assert 'include_travel_order_invoices' not in requests[-1]
+    assert cli.main([*args, '--include-travel-order-invoices']) == 0
+    assert requests[-1]['include_travel_order_invoices'] is True
+    with pytest.raises(ValueError, match='travel_order_invoices_require_travel_expense'):
+        owner.dispatch(app, started['run_id'], requests[-1])
+    with pytest.raises(ValueError, match='travel_order_invoice_selection_invalid'):
+        owner.dispatch(app, started['run_id'], {**requests[-1], 'include_travel_order_invoices': 'false'})
+    assert app.store.get_task(task_id)['status'] == 'queued'
+    app.store.connection.close()
+
+
 @pytest.mark.parametrize('unresolved_submission', [False, True])
 def test_orphaned_finish_accepts_explicit_stopped_collection_only_without_unresolved_submission(
         tmp_path, monkeypatch, capsys, unresolved_submission):
@@ -883,7 +923,7 @@ def test_failed_delivery_requires_explicit_scoped_retry(tmp_path):
         claimed = app.store.claim(first['run_id'],  expected_task_id=task['id'],
                                   )
         assert claimed['status'] == 'claimed'
-        app.store.fail_collection(first['run_id'], task['id'], 'synthetic_collection_failure')
+        app.store.fail(task['id'], 'synthetic_failure_without_collection_proof', run_id=first['run_id'])
         app.close(first['run_id'])
         second = app.pending(batch_size=1)
         assert task['id'] not in [item['id'] for item in second['tasks']]

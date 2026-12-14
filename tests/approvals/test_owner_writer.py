@@ -73,6 +73,7 @@ def collect(request_id, **options):
     return original_collect(request_id, **options)
 
 if OPERATION == 'preview':
+    demo.CONFIGS.sort(key=lambda config: config['flow_key'] != 'general_expense')
     finance_precheck.load_policy = lambda: {'synthetic': True}
     demo.DemoApi.predict = predict
 if OPERATION == 'postcheck':
@@ -82,7 +83,10 @@ demo.DemoApi.submit_and_verify = submit
 if __name__ == '__main__':
     raise SystemExit(cli.main())
 '''.replace('PROJECT', repr(str(PROJECT))).replace('CONTROL', repr(str(control_path))).replace('OPERATION', repr(operation)).replace('MARKER', repr(str(tmp_path / 'postcheck-delay'))).replace('BLOCK_COLLECTION', repr(str(tmp_path / 'block-collection'))))
-        process = subprocess.Popen([sys.executable, str(entry), '--root', str(tmp_path), 'start', '--demo'],
+        arguments = [sys.executable, str(entry), '--root', str(tmp_path), 'start', '--demo']
+        if operation == 'preview':
+            arguments.extend(['--workflow', 'business_entertainment', '--workflow', 'general_expense'])
+        process = subprocess.Popen(arguments,
             cwd=PROJECT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         channels = []
         try:
@@ -92,7 +96,8 @@ if __name__ == '__main__':
                                         text=True, timeout=5)
                 return json.loads(result.stdout)
 
-            first = review_cli(tmp_path, invoke, '1', 'first', 'travel_expense')
+            first_workflow = 'general_expense' if operation == 'preview' else 'travel_expense'
+            first = review_cli(tmp_path, invoke, '1', 'first', first_workflow)
             assert first['status'] == 'reviewing'
             assert deliver(tmp_path, invoke, 1)['status'] == 'reviewed'
             if operation == 'postcheck':

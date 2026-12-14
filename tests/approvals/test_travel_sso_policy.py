@@ -149,11 +149,8 @@ def test_exact_failed_delivery_is_recollected_and_cleaned_without_resending(sso_
     assert app.store.get_task(1)['status'] == 'failed'
     assert app.inspect(1)['submissions'] == []
     app.close(run)
-    ordinary = app.pending(request_ids=['12'])
-    assert ordinary['tasks'] == []
-    app.close(ordinary['run_id'])
     policy.write_text(json.dumps(authorization))
-    retry = app.pending(request_ids=['12'], retry_failed=True, batch_size=1)['run_id']
+    retry = app.pending(request_ids=['12'], batch_size=1)['run_id']
     monkeypatch.setattr(cli, 'send', lambda _root, request: owner.dispatch(app, retry, request))
     code, collected = collect_cli(app, 1, capsys)
     assert code == 0, collected

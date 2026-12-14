@@ -56,7 +56,8 @@ def verified_tasks(store):
     tasks = []
     for row in store.connection.execute("""SELECT id,request_id,workflow_key,last_run_id,last_seen_at,error FROM tasks
             WHERE status='submitted' AND materials_cleanup_pending=0 AND failure_count=0
-            AND NOT EXISTS (SELECT 1 FROM submissions WHERE task_id=tasks.id AND status='failed')"""):
+            AND NOT EXISTS (SELECT 1 FROM submissions WHERE task_id=tasks.id AND status='failed')
+            AND NOT EXISTS (SELECT 1 FROM material_copies WHERE task_id=tasks.id)"""):
         task = dict(row)
         assessments = store.review_assessments(task['id'])
         if not assessments or any(item['assessment']['status'] != 'complete' for item in assessments):
@@ -94,9 +95,13 @@ def _assessment(store, submission):
                            if item['run_id'] == submission['run_id']
                            and item['material_sha256'] == submission['material_sha256']
                            and item['assessment']['status'] in {'complete', 'business_pending'}), {})
-    if assessment.get('status') == 'complete':
-        return {'status': 'complete'}
-    return {key: assessment[key] for key in ASSESSMENT_FIELDS if key in assessment}
+    retained = ({'status': 'complete'} if assessment.get('status') == 'complete'
+                else {key: assessment[key] for key in ASSESSMENT_FIELDS if key in assessment})
+    if submission['workflow_key'] == 'small_marketing_fee':
+        material = json.loads(store.get_task(submission['task_id'])['material_json'] or '{}')
+        if unread := material.get('attachment_read_exception', {}).get('attachments'):
+            retained['unread_signoff_attachments'] = unread
+    return retained
 
 
 def _compact(store, submission, assessment):
@@ -245,7 +250,6 @@ def _cleanup(store, *, execute, task_id, history, cutoff):
             directories.append(checkpoints)
         diagnostics = root / 'collection-errors'
         candidates.update(diagnostics.glob(f'*/{task_id}.json'))
-        candidates.update(diagnostics.glob(f'*/{task_id}/*.json'))
 
         assessment = _assessment(store, submission)
         files = {}

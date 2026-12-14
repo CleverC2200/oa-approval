@@ -14,6 +14,13 @@ def validate_stop(store, run_id, value, *, handoff=False):
             or not isinstance(value.get('reason'), str) or not value['reason'].strip()):
         raise ValueError('stop_reason_invalid')
     stop = {'kind': value['kind'], 'reason': value['reason']}
+    if 'auth_write_review_ids' in value:
+        from apps.oa.approvals import auth_recovery
+
+        if value['kind'] != 'execution_incomplete' or handoff:
+            raise ValueError('auth_stop_invalid')
+        auth_recovery.validate_stop(store, run_id, value['auth_write_review_ids'])
+        stop['auth_write_review_ids'] = value['auth_write_review_ids']
     if value['kind'] == 'user_stop' and handoff:
         raise ValueError('stop_handoff_not_allowed')
     if value['kind'] == 'authorized_handoff' and not handoff:

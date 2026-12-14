@@ -44,7 +44,30 @@ def compound(workbook):
     return bytes(header) + stream + directory.ljust(512, b'\0') + fat
 
 
-def legacy_book(path, *, defect=None, continued=False, named=False, shape_metadata=()):
+def filter_records(defect):
+    records = b'' if defect == 'no_filter_info' else biff(0x9d, struct.pack('<H', 3 if defect == 'wrong_count' else 2))
+    for column in range(2):
+        shape = art(0xf00a, struct.pack('<II', 1030 + column, 0xa00), version=2, instance=201)
+        property_id = 0x4104 if defect == 'hidden_picture' else 0x00bf
+        shape += art(0xf00b, struct.pack('<HI', property_id, 1), version=3, instance=1)
+        col = 0 if defect == 'duplicate_anchor' else column
+        shape += art(0xf010, struct.pack('<9H', 1, col, 0, 0, 0, col + 1, 0, 1, 0))
+        shape += art(0xf011)
+        if defect != 'missing_control':
+            records += biff(0xec, art(0xf004, shape, version=15))
+        kind = 0x19 if defect == 'unknown_object' else 0x14
+        flags = 1 if defect == 'user_control' else 0x101
+        obj = biff(0x15, struct.pack('<HHH', kind, 6 + column, flags) + bytes(12))
+        behavior = 0x0001 if defect == 'ordinary_list' else 0x0301
+        data = struct.pack('<10H', 0, 0, 0, behavior, 0, 2, 8, 0, 0, 0)
+        if defect == 'unread_list':
+            data += b'unknown'
+        obj += biff(0x0c, bytes(20)) + biff(0x13, data)
+        records += biff(0x5d, obj)
+    return records
+
+
+def legacy_book(path, *, defect=None, continued=False, named=False, shape_metadata=(), filters=False, pictures=True):
     pixels = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 8, 8), False)
     pixels.clear_with(255)
     png = pixels.tobytes('png')
@@ -92,11 +115,13 @@ def legacy_book(path, *, defect=None, continued=False, named=False, shape_metada
         drawing_records = biff(0xec, drawing) if drawing else b''
         if continued:
             drawing_records = biff(0xec, drawing[:23]) + biff(0x3c, drawing[23:])
-        sheets.append(bof + label + drawing_records + biff(0x5d, obj) + extra + biff(0xa))
+        controls = filter_records(defect) if filters else b''
+        pictures_data = drawing_records + biff(0x5d, obj) if pictures else b''
+        sheets.append(bof + label + controls + pictures_data + extra + biff(0xa))
     bof = biff(0x809, struct.pack('<HHHHII', 0x600, 5, 0xdbb, 0x7cc, 0, 6))
     names = ['First', 'Second']
     bounds = [struct.pack('<IBBBB', 0, 0, 0, len(name), 0) + name.encode() for name in names]
-    group_records = biff(0xeb, drawings)
+    group_records = biff(0xeb, drawings) if pictures else b''
     if continued:
         group_records = biff(0xeb, drawings[:101]) + biff(0x3c, drawings[101:])
     globals_size = len(bof) + sum(4 + len(bound) for bound in bounds) + len(group_records) + 4
@@ -109,6 +134,32 @@ def legacy_book(path, *, defect=None, continued=False, named=False, shape_metada
     workbook = bof + b''.join(biff(0x85, bound) for bound in bounds) + group_records + biff(0xa) + b''.join(sheets)
     path.write_bytes(compound(workbook))
     return png
+
+
+@pytest.mark.parametrize('pictures', [False, True])
+def test_prepare_legacy_auto_filters_preserve_text_and_pictures(tmp_path, pictures):
+    source = tmp_path / 'filters.xls'
+    png = legacy_book(source, filters=True, pictures=pictures)
+    result = prepare(files=[source], output_dir=tmp_path / 'prepared')
+    assert result['status'] == 'complete'
+    prepared = json.loads(Path(result['material_file']).read_text())['prepared']
+    assert 'value' in str(prepared['structured_contents'][0]['key_text'])
+    images = prepared['images']
+    assert [image['spreadsheet_cell'] for image in images] == (['First!B3', 'Second!C4'] if pictures else [])
+    assert all(Path(image['path']).read_bytes() == png and image['resource_id'] == 'local-1' for image in images)
+
+
+@pytest.mark.parametrize('defect', [
+    'ordinary_list', 'user_control', 'unknown_object', 'wrong_count', 'missing_control',
+    'no_filter_info', 'unread_list', 'duplicate_anchor', 'hidden_picture', 'missing_reference',
+    'object_without_drawing', 'linked_picture', 'unreferenced_blip', 'corrupt_image',
+])
+def test_prepare_rejects_unverified_controls_and_incomplete_filtered_pictures(tmp_path, defect):
+    source = tmp_path / 'invalid.xls'
+    legacy_book(source, filters=True, defect=defect)
+    result = prepare(files=[source], output_dir=tmp_path / 'prepared')
+    assert result['status'] == 'failed'
+    assert result['error_code'] == 'attachment_content_incomplete'
 
 
 @pytest.mark.parametrize('continued', [False, True])

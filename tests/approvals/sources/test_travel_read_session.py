@@ -309,6 +309,60 @@ def test_source_supplement_preserves_zero_time_and_ownership():
         source_data(payloads, "CASE-A")
 
 
+@pytest.mark.parametrize('source,state,summary,dom,summary_conflict,passes', [
+    (None, None, None, ['0.00'], False, True),
+    ('', '', '', ['0'], False, True),
+    (0, 0, None, ['0.00'], False, True),
+    (12, 12, None, ['12.00'], False, True),
+    (12, 12, 12, ['12.00'], False, True),
+    (None, None, None, ['1.00'], False, False),
+    (None, None, None, [], False, False),
+    (None, None, None, ['0', '0'], False, False),
+    (None, None, 12, ['12'], False, False),
+    (12, None, 12, ['12'], False, False),
+    (12, 13, 12, ['12'], False, False),
+    (12, 12, 13, ['12'], False, False),
+    (12, 12, 12, ['13'], False, False),
+    ('invalid', 'invalid', None, ['0'], False, False),
+    (None, None, None, ['0'], True, False),
+])
+def test_summary_optional_subsidy_preserves_amount_conflicts(
+    monkeypatch, source, state, summary, dom, summary_conflict, passes,
+):
+    from apps.oa.approvals.sources import travel_page_compat as compat
+
+    amounts = {key: 0 for key in compat.SUMMARY_FIELDS}
+    base = {'bxdzb': {'bxdh': 'CASE-A', 'bxpch': 'BATCH-A'}, 'fkBxdKzb': {}}
+    if source is not None:
+        base['fkBxdKzb']['cwspbzje'] = source
+    if summary is not None:
+        amounts['cwspbzje'] = summary
+    values = {'state': state, 'dom': {key: ['0'] for key in compat.SUMMARY_FIELDS}}
+    values['dom']['cwspbzje'] = dom
+    if summary_conflict:
+        values['dom']['hjdkse'] = ['1']
+    payloads = [{'path': path, 'status': 200, 'payload': {'success': True, 'result': result}}
+                for path, result in [(compat.BASE_PATH, base),
+                                     (compat.EXP_PATH, {'bxmxList': []}),
+                                     (compat.SUMMARY_PATH, amounts)]]
+    clock = SimpleNamespace(now=0)
+
+    def advance(_milliseconds):
+        clock.now += 0.15
+
+    monkeypatch.setattr(compat, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    owner = SimpleNamespace(deadline=20, payloads=payloads, marker='CASE-A', money_checks=[],
+                            session=SimpleNamespace(check_transport=lambda: None))
+    page = compat.ReadPage(SimpleNamespace(evaluate=lambda *_: values, wait_for_timeout=advance), owner)
+    if passes:
+        page.verify_money('navigation_ready')
+        assert owner.money_checks == [{'stage': 'navigation_ready', 'passed': True, 'samples_stable': 3}]
+    else:
+        with pytest.raises(ReadFailure, match='travel_summary_not_ready'):
+            page.verify_money('navigation_ready')
+        assert owner.money_checks == []
+
+
 @pytest.mark.parametrize("decision", ["client_write_error", "client_response_error"])
 def test_material_delivery_error_is_not_mistaken_for_success(decision):
     session = sessions.TravelReadSession(policy())
@@ -645,7 +699,7 @@ def test_collector_closes_read_session_even_on_pre_discovery_failure(monkeypatch
     from apps.oa.approvals.collection.case import collect_case
 
     session = sessions.TravelReadSession(policy())
-    monkeypatch.setattr(sessions, "TravelReadSession", lambda _: session)
+    monkeypatch.setattr(sessions, "TravelReadSession", lambda _, **_options: session)
     api = SimpleNamespace(
         request_context=lambda *_: (_ for _ in ()).throw(
             RuntimeError("fixture_read_failed")
@@ -735,3 +789,44 @@ def test_readonly_navigation_rejects_sso_error_before_waiting_for_source(message
     assert error.value.code == reason
     assert not error.value.retryable
     assert 'synthetic-private-trace' not in str(error.value)
+
+
+def test_travel_json_download_retries_same_bound_browser_resource(tmp_path, monkeypatch):
+    from zipfile import ZipFile
+    from apps.oa.approvals.collection.downloads import DownloadSources, download_resources
+
+    travel_policy = policy()
+    session = sessions.TravelReadSession(travel_policy)
+    resource = {"id": "travel_platform:123", "source": "travel_platform", "name": "fixture.ofd",
+                "downloadUrl": "https://trip.example.test/fcfile/fcc/opera/getFile/123/fixture.ofd"}
+    rules = Policy(travel_policy)
+    rules.files = session.files = frozenset({"123"})
+    session.transport = SimpleNamespace(policy=rules)
+    monkeypatch.setattr(session, "_verify_oa", lambda deadline: None)
+    monkeypatch.setattr(session, "_verify_trip", lambda: None)
+    monkeypatch.setattr(session, "_verify_delivery", lambda ids: None)
+    zipped = BytesIO()
+    with ZipFile(zipped, "w") as archive:
+        archive.writestr("Doc_0/Content.xml", "<Page><TextCode>synthetic invoice body</TextCode></Page>")
+    error = '{"succ_flag":"0","error_msg":"查询失败，请稍后重试"}'.encode()
+    requests = []
+
+    def evaluate(_script, options):
+        requests.append(options["url"])
+        body, kind = (error, "application/json") if len(requests) == 1 else (zipped.getvalue(), "application/octet-stream")
+        return {"status": 200, "type": kind, "request_id": "r1", "data": base64.b64encode(body).decode()}
+
+    session.page = SimpleNamespace(evaluate=evaluate)
+    transfer = DownloadTransfer(travel_policy, travel_session=session)
+    try:
+        result = download_resources(
+            [resource], sources=DownloadSources(transfer, None), dest_dir=tmp_path,
+            timeout_sec=5, allow_browser_download=True)
+    finally:
+        session.close()
+
+    assert requests == [resource["downloadUrl"]] * 2
+    assert result.disposition == "complete" and not result.errors
+    item, = result.items
+    assert item["download_diagnostics"][0]["reason"] == "attachment_source_query_failed"
+    assert len(list(tmp_path.rglob("*.ofd"))) == 1
