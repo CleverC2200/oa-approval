@@ -23,7 +23,7 @@ import fitz
 from PIL import Image, JpegImagePlugin
 
 from apps.oa.materials import formats as attachment_extractors
-from apps.oa.materials.prepared import PreparedMaterial, only_authorized_unread_attachment, read_prepared
+from apps.oa.materials.prepared import PreparedMaterial, only_authorized_unread_attachments, read_prepared
 from apps.oa.materials import reports
 from apps.oa.runtime import environment
 from apps.oa.runtime import control as runtime_control
@@ -404,7 +404,7 @@ class _InputSnapshot:
         if options.material_file:
             material, self.binding = _material(options.material_file)
             prepared = material.get('prepared') or {}
-            self.authorized_unread_only = only_authorized_unread_attachment(material)
+            self.authorized_unread_only = only_authorized_unread_attachments(material)
             presence = material.get('attachment_presence')
             if presence is not None:
                 if (not isinstance(presence, dict) or presence.get('status') != 'confirmed_empty'

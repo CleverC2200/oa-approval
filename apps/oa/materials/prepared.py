@@ -14,27 +14,37 @@ SUCCESSFUL_PREPARATION_STATUSES = {
 SKIPPED_PREPARATION_STATUSES = {'video_skipped'}
 
 
-def only_authorized_unread_attachment(material: dict) -> bool:
+def only_authorized_unread_attachments(material: dict) -> bool:
     scope = material.get('attachment_read_exception')
-    if material.get('workflow_key') != 'tpm_small_marketing_fee' or not isinstance(scope, dict):
+    if (not isinstance(scope, dict) or not _valid_digest(scope.get('form_snapshot_sha256'))
+            or not isinstance(scope.get('request_id'), str) or not scope['request_id']
+            or scope['request_id'] != material.get('request_id')
+            or not isinstance(scope.get('authorization_note'), str) or not scope['authorization_note'].strip()
+            or material.get('resources') != []
+            or any((material.get('prepared') or {}).get(key) for key in ('manifest', 'images', 'structured_contents'))):
+        return False
+    if material.get('workflow_key') == 'small_marketing_fee':
+        ids = scope.get('resource_ids')
+        attachments = scope.get('attachments')
+        return (isinstance(ids, list) and bool(ids)
+                and all(isinstance(item, str) and re.fullmatch(r'[1-9][0-9]*', item) for item in ids)
+                and len(set(ids)) == len(ids) and isinstance(attachments, list) and len(attachments) == len(ids)
+                and all(isinstance(item, dict) and item.get('resource_id') == resource_id
+                        and item.get('read_status') == 'unavailable_on_oa_page' and bool(item.get('source_references'))
+                        for item, resource_id in zip(attachments, ids)))
+    if material.get('workflow_key') != 'tpm_small_marketing_fee':
         return False
     attachment = scope.get('attachment')
-    request_id, resource_id = scope.get('request_id'), scope.get('resource_id')
-    note = scope.get('authorization_note')
+    resource_id = scope.get('resource_id')
     zero_source = scope.get('zero_byte_source')
     empty_file = scope.get('downloaded_file')
-    return (isinstance(attachment, dict) and isinstance(request_id, str) and bool(request_id)
-            and request_id == material.get('request_id')
+    return (isinstance(attachment, dict)
             and isinstance(resource_id, str) and re.fullmatch(r'[1-9][0-9]*', resource_id) is not None
-            and isinstance(note, str) and bool(note.strip())
             and attachment.get('resource_id') == resource_id and bool(attachment.get('source_field_path'))
             and (attachment.get('read_status') == 'skipped_by_user'
                  or (attachment.get('read_status') == 'skipped_zero_byte'
                      and isinstance(zero_source, dict) and zero_source.get('size_bytes') == 0
-                     and isinstance(empty_file, dict) and empty_file.get('size_bytes') == 0))
-            and _valid_digest(scope.get('form_snapshot_sha256'))
-            and material.get('resources') == []
-            and not any((material.get('prepared') or {}).get(key) for key in ('manifest', 'images', 'structured_contents')))
+                     and isinstance(empty_file, dict) and empty_file.get('size_bytes') == 0)))
 
 
 class PreparationFailure(RuntimeError):

@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections import Counter
 import json
 
+from apps.oa.approvals import auth_recovery
 from apps.oa.approvals.receipts import assess_submission
 from apps.oa.approvals.store import REVIEW_STATUSES, UNFINISHED_STATUSES, automatic_recovery_exhausted
 
@@ -105,6 +106,7 @@ def batch_status(store, run, tasks, owner):
         },
         'next_candidate': {key: candidate[key] for key in
             ('id', 'request_id', 'workflow_key', 'received_at', 'status')} if candidate is not None else None,
+        'auth_recovery': auth_recovery.report(stored, tasks, all_acceptance),
         'recovery_candidates': recovery_candidates(store, stored, tasks),
     }
 
@@ -191,7 +193,7 @@ def recovery_candidates(store, summary, tasks):
             AND NOT EXISTS(SELECT 1 FROM submissions WHERE task_id=tasks.id)
             ORDER BY julianday(received_at),CAST(request_id AS INTEGER),request_id,id"""):
         task = dict(row)
-        if task.get('collection_restart') or automatic_recovery_exhausted(task) or scope_excluded(task):
+        if task.get('auth_review_id') or task.get('collection_restart') or automatic_recovery_exhausted(task) or scope_excluded(task):
             continue
         if (task['id'] not in known and task['occurrence'] not in processed
                 or workflows and task['workflow_key'] not in workflows):
