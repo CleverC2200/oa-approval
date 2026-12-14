@@ -986,7 +986,7 @@ def test_auth_failure_keeps_attempt_diagnostics_and_never_submits(tmp_path, monk
     monkeypatch.setattr(auth, '_openssl_encrypt', lambda *_: 'fake-cipher')
     calls = []
 
-    def token(url, headers, body=''):
+    def token(url, headers, timeout, diagnostic):
         calls.append(url)
         return {'code': -1, 'status': False, 'msg': 'secret解密失败,请检查加密内容.',
                 'secret': 'synthetic-secret', 'token': 'synthetic-token'}
@@ -996,6 +996,8 @@ def test_auth_failure_keeps_attempt_diagnostics_and_never_submits(tmp_path, monk
         collect_for_review(app, run, agent_id='agent-a', expected_task_id=1, agent_workflow_key='travel_expense')
     output = cli.failure(caught.value)
     body = json.loads(Path(output['diagnostics_file']).read_text())
+    summary, = output['auth_diagnostics']
+    assert summary['operation'] == 'collect' and summary['reason'] == 'secret_decryption_failed'
     assert body['error'] == 'oa_auth_applytoken_failed'
     assert body['diagnostics'][0]['reason'] == 'secret_decryption_failed'
     assert body['diagnostics'][0]['api_code'] == -1

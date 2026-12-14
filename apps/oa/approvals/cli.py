@@ -147,11 +147,13 @@ def main(argv=None):
             emit(chat_archive_plan(json.loads(args.history_file.read_text()), args.current_thread_id))
             return 0
         if args.operation == 'predict':
-            from apps.oa.approvals.sources.prediction import predict, render_text
+            from apps.oa.approvals import auth_diagnostics
             from apps.oa.approvals.sources import auth
+            from apps.oa.approvals.sources.prediction import predict, render_text
 
-            result = predict(args.request_id, oa_origin=auth.env('OA_BASE_URL'),
-                             timeout=args.timeout, refresh=args.refresh)
+            with auth_diagnostics.capture(root, 'predict'):
+                result = predict(args.request_id, oa_origin=auth.env('OA_BASE_URL'),
+                                 timeout=args.timeout, refresh=args.refresh) | auth_diagnostics.receipt()
             if args.format == 'json':
                 emit(result)
             else:
