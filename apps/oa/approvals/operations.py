@@ -16,7 +16,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from apps.oa.approvals.collection import cache as attachment_cache
-from apps.oa.approvals import attachment_exception, batch_materials, finance_precheck, flows, receipts, retention
+from apps.oa.approvals import attachment_exception, auth_recovery, batch_materials, finance_precheck, flows, receipts, retention
 
 from apps.oa.approvals import overseas as business
 from apps.oa.approvals.collection.overseas import snapshot as overseas_snapshot
@@ -107,7 +107,9 @@ class Approval:
         return api.build_api(self.configs[0],source_policy=self.source_policy)
 
     def pending(self, workflows=None, batch_size=None, request_ids=None, continue_from=None, retry_failed=False, retry_reviewed=False,
-                recovery_request_ids=None, review_slots=None, hourly=False):
+                recovery_request_ids=None, review_slots=None, hourly=False, recover_auth_workflows=None):
+        if recover_auth_workflows and (not hourly or not isinstance(recover_auth_workflows, list)):
+            raise ValueError('hourly_auth_recovery_required')
         if review_slots is not None and (type(review_slots) is not int or review_slots not in REVIEW_SLOT_OPTIONS):
             raise ValueError('review_slots_invalid')
         if recovery_request_ids is not None and (not isinstance(recovery_request_ids, list)
@@ -151,7 +153,7 @@ class Approval:
         run = self.store.start_run(rows,batch_size=batch_size, continue_from=continue_from, retry_failed=retry_failed,
                                   retry_reviewed=retry_reviewed,
                                   recovery_request_ids=recovery_request_ids,
-                                  pending_count=len(pending_rows), hourly=hourly,
+                                  pending_count=len(pending_rows), hourly=hourly, recover_auth_workflows=recover_auth_workflows,
                                   selection={'workflows':workflows, 'batch_size':batch_size, 'request_ids':request_ids,
                                              'recovery_request_ids':recovery_request_ids,
                                              'review_slots': REVIEW_SLOTS if review_slots is None else review_slots})
@@ -219,6 +221,8 @@ class Approval:
             material_file.write_text(encoded(material),encoding="utf-8")
             files = material_paths(material) | {material_file} | {path for path in (directory / "rules").rglob("*") if path.is_file()}
             frozen = {str(path):file_digest(path) for path in files}
+            if task['auth_recovery_run_id'] == run_id:
+                auth_recovery.verify_collection(self.store, task, material_file, frozen)
             missing = invoice_originals.readiness_diagnostics(material)
             incomplete = CollectionFailure('invoice_original_coverage_incomplete', diagnostics=missing) if missing else None
             if 'dealer_finance_evidence' in material:
@@ -234,7 +238,8 @@ class Approval:
             )
         except Exception as error:
             code, report = self._write_collection_diagnostics(task, directory, error)
-            if report is not None and isinstance(error, CollectionFailure) and error.source_unavailable:
+            if (report is not None and isinstance(error, CollectionFailure) and error.source_unavailable
+                    and task['auth_recovery_run_id'] != run_id):
                 pause = self.store.pause_invoice_title_source(run_id, task['id'], report)
                 return {'run_id': run_id, 'task_id': task['id'], 'status': 'waiting',
                         'reason': 'source_unavailable', 'source_pause': pause}
@@ -391,7 +396,7 @@ class Approval:
                 'evidence_files': json.loads(review['delivery_json'])['assessment']['evidence_files']}
 
     def submit(self, task_id, *, confirm_write=False, allow_overseas=False, run_id=None):
-        with self._writer_lock():
+        with self._writer_lock(), auth_recovery.record_prewrite(self.store, task_id, confirm_write):
             task = self.store.get_task(task_id)
             if run_id is not None and task['last_run_id'] != run_id:
                 raise ValueError('task_run_mismatch')
@@ -450,6 +455,8 @@ class Approval:
                 writer = build_writer_api(source_policy=self.source_policy)
             if delivery is not None and delivery['action'] == 'transfer':
                 delivery = writer.prepare_transfer(task['request_id'], delivery)
+            if task['auth_recovery_run_id'] == task['last_run_id']:
+                auth_recovery.verify_target(self._api(), task, material, matches[0])
             submission = self.store.begin_submission(task_id,review["id"],
                 result={'delivery': delivery} if delivery is not None else None)
             try:

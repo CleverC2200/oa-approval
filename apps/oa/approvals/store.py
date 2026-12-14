@@ -8,6 +8,7 @@ from pathlib import Path
 import sqlite3
 from uuid import uuid4
 
+from apps.oa.approvals import auth_recovery
 from apps.oa.materials.reports import review_contents
 
 
@@ -114,6 +115,8 @@ class Store:
                 ('tasks', 'recognition_json', 'TEXT'),
                 ('tasks', 'materials_cleanup_pending', 'INTEGER'),
                 ('tasks', 'collection_restart', 'TEXT'),
+                ('tasks', 'auth_review_id', 'INTEGER'),
+                ('tasks', 'auth_recovery_run_id', 'TEXT'),
                 ('reviews', 'delivery_json', "TEXT NOT NULL DEFAULT '{}'")):
             if column not in {row['name'] for row in self.connection.execute(f'PRAGMA table_info({table})')}:
                 self.connection.execute(f'ALTER TABLE {table} ADD COLUMN {column} {definition}')
@@ -162,7 +165,7 @@ class Store:
         return stored['selection']
 
     def start_run(self, rows, batch_size=None, *, continue_from=None, selection=None, retry_failed=False, retry_reviewed=False,
-                  recovery_request_ids=None, pending_count=None, hourly=False):
+                  recovery_request_ids=None, pending_count=None, hourly=False, recover_auth_workflows=None):
         if batch_size is not None and (isinstance(batch_size,bool) or not isinstance(batch_size,int) or batch_size < 0):
             raise ValueError("batch_size_invalid")
         run_id, timestamp = uuid4().hex, now()
@@ -172,6 +175,8 @@ class Store:
             stored = {'selection':selection} if selection is not None else {}
             if hourly:
                 stored['hourly'] = True
+                if recover_auth_workflows:
+                    stored['recover_auth_workflows'] = recover_auth_workflows
             pending = {'snapshot_at': timestamp, 'raw_count': len(rows) if pending_count is None else pending_count,
                        'selected_count': len(rows), 'outside_selection_count': 0 if pending_count is None else pending_count - len(rows),
                        'excluded': []}
@@ -207,12 +212,25 @@ class Store:
                     raise ValueError("pending_identity_missing")
                 occurrence = occurrence_key(row)
                 previous_task = self.connection.execute(
-                    """SELECT id,status,collection_restart,last_run_id,failure_count,
+                    """SELECT id,status,collection_restart,last_run_id,failure_count,auth_review_id,
+                        auth_recovery_run_id,workflow_key,operator_id,received_at,error,
                         NOT EXISTS(SELECT 1 FROM submissions WHERE task_id=tasks.id) AS never_submitted,
                         EXISTS(SELECT 1 FROM reviews WHERE task_id=tasks.id)
                         AND NOT EXISTS(SELECT 1 FROM submissions WHERE task_id=tasks.id) AS unsubmitted_review
                     FROM tasks WHERE occurrence=?""", (occurrence,)).fetchone()
-                recovering = (previous_task is not None and occurrence not in recovered
+                auth_retry = False
+                if (previous_task and previous_task['auth_review_id']
+                        and not (retry_failed if previous_task['status'] == 'failed' else retry_reviewed)
+                        and previous_task['status'] not in {'submitted', 'unknown', 'submitting'}):
+                    reason = auth_recovery.exclusion(self, previous_task, workflow, received, stored.get('recover_auth_workflows', []))
+                    if reason:
+                        pending['excluded'].append({'task_id': previous_task['id'], 'request_id': request_id,
+                            'reason': 'historical_failure' if previous_task['status'] == 'failed' else 'unsubmitted_review',
+                            'auth_reason': reason,
+                            'recovery_count': int(bool(previous_task['auth_recovery_run_id'] or previous_task['failure_count']))})
+                        continue
+                    auth_retry = True
+                recovering = auth_retry or (previous_task is not None and occurrence not in recovered
                               and (previous_task['status'] == 'failed' and request_id in (recovery_request_ids or [])
                               or previous_task['status'] == 'queued' and previous_task['id'] in pending_recovery))
                 restart_ready = (previous_task is not None and previous_task['collection_restart'] == 'ready'
@@ -340,10 +358,18 @@ class Store:
             if candidate['id'] != expected_task_id:
                 return decision('refused', 'expected_task_changed')
             authorization = authorize(candidate) if authorize is not None else None
+            auth_retry = (candidate['auth_review_id'] and candidate['workflow_key'] in
+                          json.loads(run['summary_json']).get('recover_auth_workflows', []))
+            if auth_retry:
+                from apps.oa.runtime import control
+
+                if control.stop_requested():
+                    return decision('blocked', 'user_stop')
+                self.connection.execute('UPDATE tasks SET auth_recovery_run_id=? WHERE id=?', (run_id, candidate['id']))
             self.connection.execute("UPDATE tasks SET status='preparing',agent_id=NULL,recognition_json=NULL,collection_restart=NULL WHERE id=?",
                                     (candidate['id'],))
             return {'run_id': run_id, 'status': 'claimed', 'task': self.get_task(candidate['id']),
-                    **({'fresh_collection': True} if candidate['collection_restart'] == 'ready' else {}),
+                    **({'fresh_collection': True} if auth_retry or candidate['collection_restart'] == 'ready' else {}),
                     **({'authorization': authorization} if authorize is not None else {})}
 
     def dispatch_review(self, run_id, *, expected_task_id=None, agent_id=None, agent_workflow_key=None, recognition=None):
@@ -431,7 +457,8 @@ class Store:
 
     def fail_collection(self, run_id, task_id, error):
         with self.connection:
-            self.connection.execute("""UPDATE tasks SET status='failed',error=?,failure_count=failure_count+1,collection_restart='purge'
+            self.connection.execute("""UPDATE tasks SET status='failed',error=?,failure_count=failure_count+1,
+                collection_restart=CASE WHEN auth_review_id IS NULL THEN 'purge' END
                 WHERE id=? AND last_run_id=? AND status='preparing'
                 AND EXISTS(SELECT 1 FROM runs WHERE id=last_run_id AND status IN ('running','blocked'))""",
                 (error, task_id, run_id))
@@ -470,7 +497,7 @@ class Store:
                 material_json=?,rule_file=?,status=CASE WHEN status='preparing' THEN ? ELSE status END,
                 error=CASE WHEN status='preparing' THEN ? ELSE error END,
                 failure_count=failure_count+CASE WHEN status='preparing' THEN ? ELSE 0 END,
-                collection_restart=CASE WHEN status='preparing' AND ? THEN 'purge' ELSE collection_restart END
+                collection_restart=CASE WHEN status='preparing' AND auth_review_id IS NULL AND ? THEN 'purge' ELSE collection_restart END
                 WHERE id=? AND last_run_id=? AND status IN ('preparing','failed')
                 AND EXISTS(SELECT 1 FROM runs WHERE id=last_run_id AND status IN ('running','blocked'))""",
                 (str(material_file),material_sha256,encoded(frozen),encoded(material),str(rule_file),
@@ -584,6 +611,9 @@ class Store:
             if (review['id'] != review_id or review['run_id'] != task['last_run_id']
                     or review['material_sha256'] != task['material_sha256']):
                 raise ValueError('review_mismatch')
+            if task['auth_recovery_run_id'] == task['last_run_id'] and self.connection.execute(
+                    'SELECT 1 FROM submissions WHERE task_id=?', (task_id,)).fetchone():
+                raise ValueError('submission_already_started')
             cursor = self.connection.execute("INSERT INTO submissions(task_id,review_id,run_id,started_at,status,result_json) VALUES (?,?,?,?,'started',?)",
                 (task_id,review_id,task["last_run_id"],now(),encoded(result or {})))
             self.connection.execute("UPDATE tasks SET status='submitting' WHERE id=?", (task_id,))
@@ -599,7 +629,8 @@ class Store:
                     "UPDATE runs SET status='blocked' WHERE id=(SELECT run_id FROM submissions WHERE id=?) AND ended_at IS NULL",
                     (submission_id,))
             elif status == "submitted":
-                self.connection.execute('UPDATE tasks SET materials_cleanup_pending=1 WHERE id=? AND materials_cleanup_pending IS NULL', (row[0],))
+                self.connection.execute('''UPDATE tasks SET materials_cleanup_pending=1
+                    WHERE id=? AND materials_cleanup_pending IS NULL AND auth_review_id IS NULL''', (row[0],))
                 self.connection.execute("""UPDATE runs SET status='closed'
                     WHERE id=(SELECT run_id FROM submissions WHERE id=?)
                     AND status='blocked' AND ended_at IS NOT NULL AND json_type(summary_json,'$.execution')='object'""",
@@ -714,6 +745,8 @@ class Store:
                     self.connection.execute('UPDATE runs SET summary_json=? WHERE id=?', (encoded(stored), run_id))
                 return {'run_id': run_id, 'status': 'closed', 'summary': summary,
                         **{key: stored[key] for key in ('execution', 'closure', 'cleanup') if key in stored}}
+            if stop and stop.get('auth_write_review_ids'):
+                auth_recovery.bind_reviews(self, stop['auth_write_review_ids'])
             pending = pending_cleanup(self, run_id=run_id, default='awaiting_cleanup_sweep')
             if pending:
                 stored['cleanup'] = {'status': 'deferred', 'reason': 'awaiting_cleanup_sweep', 'pending_tasks': pending}
