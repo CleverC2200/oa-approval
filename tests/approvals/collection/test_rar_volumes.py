@@ -64,7 +64,8 @@ def test_collect_isolates_missing_rar_volume_then_recovers_using_fresh_originals
     original = next(Path(report['material_directory']).rglob('101_evidence.part1.rar'))
     assert original.read_bytes() == FIRST
     status = query(tmp_path, 'status', run_id=run['run_id'], view='batch')
-    assert [item['request_id'] for item in status['recovery_candidates']] == [task['request_id']]
+    assert status['recovery_candidates'] == []
+    assert status['isolated_failures']['items'][0]['suggested_action'] == '等旧材料清理完成后重新采集'
     assert app.inspect(task['id'])['task']['status'] == 'failed'
     collected_normal = app.collect(run['run_id'], expected_task_id=normal['id'])
     assert collected_normal['status'] == 'prepared'
@@ -72,10 +73,11 @@ def test_collect_isolates_missing_rar_volume_then_recovers_using_fresh_originals
     assert any('8.25' in line for line in normal_material['prepared']['structured_contents'][0]['key_text'])
     app.fail(run['run_id'], normal['id'], 'synthetic_test_finished')
     app.close(run['run_id'])
+    assert not original.exists()
+    assert Path(failed.value.diagnostics_file).is_file()
 
     remote['102'] = LAST
-    recovery = app.pending(workflows=['general_expense'], batch_size=1,
-                           recovery_request_ids=[task['request_id']])
+    recovery = app.pending(workflows=['general_expense'], batch_size=1)
     result = app.collect(recovery['run_id'], expected_task_id=task['id'])
     assert result['status'] == 'prepared'
     material = json.loads(Path(result['material_file']).read_text())
@@ -88,7 +90,7 @@ def test_collect_isolates_missing_rar_volume_then_recovers_using_fresh_originals
                for item in (first, last))
     original_paths = [Path(item['local_readonly_path']) for item in (first, last)]
     assert [path.read_bytes() for path in original_paths] == [FIRST, LAST]
-    assert original_paths[0] != original and original.read_bytes() == FIRST
+    assert original_paths[0] != original and not original.exists()
     assert material['prepared']['structured_contents'][0]['parent_resource_id'] == '101'
     assert Counter(calls) == {'101': 2, '102': 1, '201': 1}
     dispatch = app.dispatch_review(recovery['run_id'], expected_task_id=task['id'],

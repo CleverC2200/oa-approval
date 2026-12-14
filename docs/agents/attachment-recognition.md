@@ -7,7 +7,7 @@ bash .codex/python.sh -m apps.oa.materials recognize \
   --material-file "$OA_MATERIAL_FILE"
 ```
 
-`OA_MATERIAL_FILE` 使用本单 collect 返回的冻结材料路径。默认在该材料版本目录的 `recognitions/<新标识>/` 保存结果，每次读取使用新目录；需要指定位置时传 `--output-dir` 指向尚不存在的目录，旧报告和原件保留。只有处理独立图片时才使用可重复的 `--file /absolute/path/page.png`；该输入使用临时资源编号，不能使用真实附件定向参数，保存观察前须对应到原附件。
+`OA_MATERIAL_FILE` 使用本单 collect 返回的冻结材料路径。默认在该材料版本目录的 `recognitions/<新标识>/` 保存结果，每次读取使用新目录；需要指定位置时，传 `--output-dir` 指向本单材料版本下尚不存在的子目录。旧报告和原件保留供本次核对。只有处理独立图片时才使用可重复的 `--file /absolute/path/page.png`；该输入使用临时资源编号，不能使用真实附件定向参数，保存观察前须对应到原附件。
 
 读取 `collect` 返回的整份冻结材料时，使用 `--material-file /absolute/path/material.json`。`prepared.structured_contents` 的完整解析内容直接交给审核 Agent，报告标记 `source=parser`，保留原始文本、定位和子资源归属，不发送 DeepSeek。全部准备图片仍按现有流程识别，包括已有解析文字的 PDF 图片。只有文本的输入不需要 API key。该参数与单文件输入择一使用。
 
@@ -18,7 +18,7 @@ bash .codex/python.sh -m apps.oa.materials recognize \
   --material-file /absolute/path/material.json \
   --resource-id attachment-1 --page 2 \
   --region 100 200 900 600 --rotate 90 \
-  --output-dir /absolute/path/new-reread-directory
+  --output-dir "$(dirname "$OA_MATERIAL_FILE")/recognitions/new-reread-directory"
 ```
 
 `--region x0 y0 x1 y1` 按原图像素坐标局部复读，选中内容必须是唯一图片页，文本不参与裁剪。定向报告的 `coverage` 分别为 `selected_resource`、`selected_page` 或 `image_region`；局部完成只表示选中内容已读，不能记为整份材料完成。默认仍读取整份材料。工具只读取并发送选中内容，原件、冻结材料和旧报告均保留。每次复读使用新的输出目录。
@@ -62,5 +62,7 @@ bash .codex/python.sh -m apps.oa.approvals --root "${OA_RUNTIME_ROOT:?}" deliver
 超大图按原像素分块识别，记录各分区坐标。原件不缩放覆盖，全部分区完成才表示该页识别完成；局部失败和视频未读取明确保留。高影响金额、主体、日期、里程等读数不稳定时定向复读，仍不能确定则在业务意见中说明缺口。
 
 模型因输出长度上限截断时，入口在原预算内对该页或分区进行有界细分，丢弃截断正文，保留 `truncated_responses` 诊断及原图坐标。全部子分区读取完成才记为该页完成；达到细分边界、预算耗尽或任一子分区失败时仍报告失败，已完成分区保留在失败报告中。其他 API 错误不触发此细分。定向区域继续只代表该区域覆盖。
+
+超时、临时 DNS 错误、连接中断及可重试的 HTTP 错误在本次识别预算内重发失败的同一页或分区一次。证书、权限、选择校验和原件变化按实际错误结束。服务要求等待超过本次短暂重试窗口时保留失败回执。完整报告的 `request_failures` 记录请求定位、尝试次数、脱敏原因和可用的 HTTP 状态，`last_request_failure` 在 CLI 与进度摘要提供最后一次请求失败。失败后已完成的页面继续保留，定向报告恢复成功后仍只覆盖所选范围。
 
 财务图片按[证据规则](../../.agents/skills/oa-finance-preaudit/references/observation-contract.md)读取，其他流程按当前匹配规则决定是否直接观察原图。压缩阅读副本见[图片压缩](image-compression.md)。

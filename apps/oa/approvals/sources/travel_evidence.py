@@ -68,6 +68,12 @@ class CandidateAssessment:
     diagnostics: tuple[dict, ...]
 
 
+def expense_invoice_identity(rows):
+    return frozenset(tuple(str(row.get(key) or "") for key in (
+        "id", "dbid", "cpbh", "ddlx", "sjly", "ywdh", "bxdh", "bxpch",
+    )) for row in rows)
+
+
 @dataclass(frozen=True, slots=True)
 class CandidateObservation:
     text: str = ""
@@ -80,6 +86,8 @@ class CandidateObservation:
     source_facts: tuple[dict, ...] = ()
     order_invoices: tuple[dict, ...] = ()
     read_error: dict | None = None
+    expense_rows: tuple[dict, ...] = ()
+    native_inventory_verified: bool = False
 
     @classmethod
     def failure(
@@ -167,6 +175,9 @@ class TravelEvidence:
     facts: tuple[dict, ...] = ()
     errors: tuple[TravelReadError, ...] = ()
     _scan: dict | None = None
+    invoice_exempt_details: frozenset[str] = frozenset()
+    all_expenses_invoice_exempt: bool = False
+    manual_attachment_scope_verified: bool = False
 
     @classmethod
     def empty(cls) -> TravelEvidence:
@@ -191,6 +202,8 @@ class TravelEvidence:
         valid, diagnostics, targets, inventory = [], [], [], []
         seen_ids, seen_bodies = set(), set()
         page_fields, hotel_diagnostics = [], []
+        expense_rows, expense_signatures = (), set()
+        native_inventory_verified = False
         for observation in observations:
             assessment = observation.assess(
                 expected_marker=flow_mark,
@@ -200,6 +213,10 @@ class TravelEvidence:
             if not assessment.target_usable:
                 continue
             valid.append(observation)
+            if observation.expense_rows or observation.native_inventory_verified:
+                expense_signatures.add(expense_invoice_identity(observation.expense_rows))
+                expense_rows = observation.expense_rows
+                native_inventory_verified |= observation.native_inventory_verified and assessment.attempt_complete
             hotel_diagnostics.extend(travel_hotel.detail_diagnostic(detail, index, observation.browser)
                                      for index, detail in enumerate(observation.hotel_details)
                                      if detail.get("read_status") in ("read", "failed")
@@ -251,6 +268,10 @@ class TravelEvidence:
                                 "source": "travel_platform", "source_request_id": str(request_id),
                                 "discovery_ref": f"travel_platform:{flow_mark}"})
         page_fields.extend(invoice_facts)
+        exempt_orders, exempt_details, all_exempt = travel_invoices.exempt_orders(
+            expense_rows if len(expense_signatures) == 1 else (), fields,
+        )
+        page_fields.extend(exempt_orders)
         page_fields.extend(
             travel_hotel.fields_for_details(
                 fields,
@@ -287,9 +308,10 @@ class TravelEvidence:
                     ),
                 ),
             )
+        manual_scope_verified = bool(exempt_orders) and native_inventory_verified
         scan = None
         if (
-            inventory
+            inventory or manual_scope_verified
             or any(item.scan_status == "empty" for item in valid)
             and not manual_targets
         ):
@@ -299,10 +321,13 @@ class TravelEvidence:
                 "source_request_id": str(request_id),
                 "discovery_ref": f"travel_platform:{flow_mark}",
                 **({"inventory": inventory} if inventory else {}),
+                **({"native_manual_inventory_verified": True} if manual_scope_verified else {}),
                 **({"diagnostics": diagnostics + hotel_diagnostics} if diagnostics or hotel_diagnostics else {}),
             }
         if targets or any(item.scan_status == "empty" for item in valid):
-            return cls(tuple(targets), facts, _scan=scan)
+            return cls(tuple(targets), facts, _scan=scan, invoice_exempt_details=exempt_details,
+                       all_expenses_invoice_exempt=all_exempt,
+                       manual_attachment_scope_verified=manual_scope_verified)
         return cls(
             facts=facts,
             _scan=scan,
@@ -355,6 +380,7 @@ class TravelEvidence:
         source_file_ids: set[str],
         source_resource_count: int,
         declared_count: int | None,
+        include_travel_order_invoices: bool = False,
     ) -> TravelCoverage:
         inventory = (self._scan or {}).get("inventory") or []
         sightings = len(inventory) if inventory else source_resource_count
@@ -369,6 +395,7 @@ class TravelEvidence:
         )
         additional_order_invoice_ids = order_invoice_ids - counted_file_ids
         sightings += len(additional_order_invoice_ids)
+        manual_scope = self.manual_attachment_scope_verified and not include_travel_order_invoices
         complete = all(
             item.get("reason") == "empty_placeholder"
             or (
@@ -376,7 +403,7 @@ class TravelEvidence:
                 and item.get("file_ref") in source_file_ids
             )
             for item in inventory
-        ) and (declared_count is None or sightings >= declared_count)
+        ) and (manual_scope or declared_count is None or sightings >= declared_count)
         return TravelCoverage(
             complete,
             {
@@ -389,6 +416,7 @@ class TravelEvidence:
                 "unique_source_resource_count": source_resource_count,
                 "order_invoice_resource_count": len(order_invoice_ids),
                 "additional_order_invoice_count": len(additional_order_invoice_ids),
+                "manual_attachment_scope_verified": manual_scope,
             },
             tuple(inventory) + tuple(
                 item for item in (self._scan or {}).get("diagnostics", [])

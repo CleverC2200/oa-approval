@@ -67,7 +67,8 @@ def _recognize(args):
                             'coverage': report.get('coverage'), 'reason': report.get('reason'),
                             'selection': report.get('selection'),
                             'observations_file': report.get('observations_file'), 'error_code': report.get('error_code')}
-                         | {key: diagnostic[key] for key in ('failure_stage', 'failed_part') if key in diagnostic}, ensure_ascii=False))
+                         | {key: diagnostic[key] for key in ('failure_stage', 'failed_part', 'last_request_failure')
+                            if key in diagnostic}, ensure_ascii=False))
         return 0 if report['status'] in {'complete', 'skipped'} else 1
     except (OSError, ValueError) as error:
         code = str(error) if str(error) in {'attachment_api_key_missing', 'attachment_recognition_input_invalid', 'attachment_recognition_timeout_invalid', 'attachment_region_invalid', 'attachment_region_source_invalid', 'attachment_rotation_invalid', 'attachment_resource_invalid', 'attachment_page_invalid'} else 'attachment_recognition_start_failed'

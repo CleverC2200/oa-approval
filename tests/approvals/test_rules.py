@@ -91,15 +91,18 @@ def test_frozen_rule_links_stay_inside_complete_current_package(rule_case, workf
         root = Path(collected['rules_root'])
         expected = set() if workflow_key in {'overseas_invoice', 'dealer_closure'} else {workflow_key.replace('_', '-') + '.md'}
         assert {path.name for path in root.rglob('flows/*.md')} == expected
+        assert (root / 'docs/agents/approval-opinion.md').is_file()
         if workflow_key == 'overseas_invoice':
             assert {str(path.relative_to(root)) for path in root.rglob('*') if path.is_file()} == {
                 '.agents/skills/oa-overseas-invoice/SKILL.md', 'docs/overseas-invoice.md',
+                'docs/agents/approval-opinion.md',
                 '.agents/skills/oa-finance-preaudit/references/review-assessment.md'}
         if workflow_key == 'dealer_closure':
             assert {str(path.relative_to(root)) for path in root.rglob('*') if path.is_file()} == {
                 '.agents/skills/oa-dealer-closure/SKILL.md',
                 '.agents/skills/oa-dealer-closure/references/read-sources.md',
                 '.agents/skills/oa-dealer-closure/references/result-format.md',
+                'docs/agents/approval-opinion.md',
                 '.agents/skills/oa-finance-preaudit/references/review-assessment.md'}
         for document in root.rglob('*.md'):
             for link in re.findall(r'\]\(([^)]+)\)', document.read_text()):

@@ -120,6 +120,33 @@ def valid_attachment_file(path: Path) -> bool:
         return False
 
 
+def _confirmed_tpm_zero_byte_error(resource: dict, path: Path, *, origin: str, requested: str,
+                                   response, cookie: str) -> DownloadError | None:
+    if not resource.get("_tpm_zero_byte_exception") or not path.is_file() or path.stat().st_size != 0:
+        return None
+    if (response.getcode() != 200 or response.headers.get("Content-Range") is not None
+            or response.headers.get("Content-Length") not in (None, "0")):
+        return None
+    from apps.oa.approvals.sources import native_documents, official_sql
+
+    file_id = str(resource.get("id") or "")
+    authenticated = {**resource, "_ephemeral_cookie_header": cookie}
+    received = response.geturl()
+    if not all(native_documents.accepts(authenticated, url, base_url=origin) for url in (requested, received)):
+        return None
+    requested_id, received_id = (
+        urllib.parse.parse_qs(urllib.parse.urlsplit(url).query)["fileid"][0] for url in (requested, received))
+    if received_id not in (requested_id, file_id):
+        return None
+    source = official_sql.tpm_zero_byte_attachment(resource["_workflow_request_id"], file_id)
+    if not source:
+        return None
+    return DownloadError("attachment_download_failed", "OA 确认该 TPM 附件为零字节", ({
+        "stage": "attachment_download", "reason": "downloaded_zero_bytes", "file_ref": file_id,
+        "zero_byte_source": source, "downloaded_file": {"path": str(path), "size_bytes": 0},
+    },))
+
+
 def close_chrome_blocking_tabs() -> None:
     if is_enabled(os.environ.get("OA_KEEP_BROWSER_TABS")):
         return
@@ -391,7 +418,7 @@ class DownloadTransfer:
         resource: dict,
         timeout_sec: int,
         headless: bool,
-    ) -> Path:
+    ) -> Path | Failed:
         from playwright.sync_api import sync_playwright
 
         state = self.rpa_storage_state(timeout_sec=5)
@@ -463,6 +490,10 @@ class DownloadTransfer:
                             "kind": "attachment",
                         },
                     )
+                    if zero := _confirmed_tpm_zero_byte_error(
+                            resource, target, origin=self.policy.attachments.oa_origin,
+                            requested=url, response=response, cookie=cookie):
+                        return Failed(zero)
                 return target
             finally:
                 if browser is not None:
@@ -614,6 +645,10 @@ class DownloadTransfer:
                         "kind": "attachment",
                     },
                 )
+                if zero := _confirmed_tpm_zero_byte_error(
+                        resource, dest, origin=self.policy.attachments.oa_origin,
+                        requested=url, response=resp, cookie=cookie_header):
+                    return Failed(zero)
             if not valid_attachment_file(dest):
                 code = _file_download_fail_code(dest)
                 try:
@@ -783,7 +818,7 @@ class DownloadTransfer:
                         headless=browser_silent_enabled()
                         or headless_browser_download_enabled(),
                     )
-                    return Downloaded(path)
+                    return path if isinstance(path, Failed) else Downloaded(path)
                 except Exception as error:
                     code = (
                         str(error)

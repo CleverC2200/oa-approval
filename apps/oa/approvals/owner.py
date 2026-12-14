@@ -73,7 +73,15 @@ def postcheck_without_owner(root, task_id, *, confirmation_note=None, expected_s
         require_production_main()
         approval = Approval(root, source_policy=load_source_policy())
         try:
-            return approval.postcheck(task_id, confirmation_note=confirmation_note, expected_submission_id=expected_submission_id)
+            result = approval.postcheck(task_id, confirmation_note=confirmation_note, expected_submission_id=expected_submission_id)
+            if result['status'] == 'submitted':
+                run_id = approval.store.get_task(task_id)['last_run_id']
+                if (approval.store.run(run_id)['status'] == 'closed'
+                        and approval.store.connection.execute('SELECT 1 FROM material_copies WHERE run_id=? LIMIT 1',
+                                                              (run_id,)).fetchone()):
+                    cleanup = result.get('cleanup', {'status': 'completed'})
+                    result['cleanup'] = approval.cleanup_finished_materials(run_id, cleanup, only_copies=True)
+            return result
         finally:
             approval.store.connection.close()
 
@@ -137,8 +145,15 @@ def dispatch(approval, run_id, request):
     operation = request['operation']
     if operation == 'collect':
         return approval.collect(run_id, expected_task_id=request.get('expected_task_id'),
-                                **{name: request[name] for name in ('travel_read_exception', 'attachment_read_exception')
+                                **{name: request[name] for name in ('travel_read_exception', 'attachment_read_exception',
+                                                                   'include_travel_order_invoices')
                                    if name in request})
+    if operation == 'copy-materials':
+        from apps.oa.approvals import material_copies
+
+        if request.get('run_id') != run_id:
+            raise ValueError('run_mismatch')
+        return material_copies.copy(approval.store, run_id, request['task_id'], request.get('material_sha256'))
     if operation == 'status':
         return {'run_id': run_id, 'status': approval.store.run(run_id)['status']}
     if operation == 'dispatch-review':
@@ -339,7 +354,10 @@ class _Collection:
         context = multiprocessing.get_context('spawn')
         receiver, output = context.Pipe(duplex=False)
         directory = root / 'collection-states'
-        directory.mkdir(exist_ok=True, mode=0o700)
+        task_id = request.get('expected_task_id')
+        if type(task_id) is int and task_id > 0:
+            directory /= str(task_id)
+        directory.mkdir(parents=True, exist_ok=True, mode=0o700)
         phase_file = directory / f'{uuid4().hex}.json'
         process = context.Process(target=collect_process, args=(root, demo, run_id, request, output, source_policy, phase_file))
         try:
@@ -483,7 +501,7 @@ class _RoundSession:
                 self._collect(request, respond)
             elif source == 'socket' and request.get('operation') in {'submit', 'preview', 'postcheck'}:
                 self._write(request, respond)
-            elif self._finishing and request.get('operation') == 'dispatch-review':
+            elif self._finishing and request.get('operation') in {'copy-materials', 'dispatch-review'}:
                 respond({'run_id': self._run_id, 'status': 'blocked', 'reason': 'run_finishing'})
             else:
                 respond(dispatch(self._approval, self._run_id, request))
@@ -599,7 +617,7 @@ def require_production_main(project=None):
 
 def serve(root, *, demo=False, workflows=None, limit=20, full=False, batch_size=None, request_ids=None,
           continue_from=None, retry_failed=False, retry_reviewed=False, recovery_request_ids=None,
-          review_slots=None, hourly=False, stopped_run_file=None):
+          review_slots=None, hourly=False, stopped_run_file=None, recover_auth_workflows=None):
     from apps.oa.approvals.operations import Approval
 
     if hourly:
@@ -642,7 +660,7 @@ def serve(root, *, demo=False, workflows=None, limit=20, full=False, batch_size=
                 started = approval.pending(workflows=workflows, batch_size=batch_size, request_ids=request_ids,
                                            continue_from=continue_from, retry_failed=retry_failed, retry_reviewed=retry_reviewed,
                                            recovery_request_ids=recovery_request_ids, review_slots=review_slots,
-                                           hourly=hourly)
+                                           hourly=hourly, recover_auth_workflows=recover_auth_workflows)
                 if reconciliation is not None:
                     receipt = travel_reconciliation.save(root, started['run_id'], reconciliation)
                     approval.store.record_travel_reconciliation(started['run_id'], receipt)

@@ -13,14 +13,17 @@ from apps.oa.runtime import control as runtime_control
 
 
 _runtime_root = ContextVar('attachment_cache_runtime_root', default=None)
+_read_existing = ContextVar('attachment_cache_read_existing', default=True)
 
 
 @contextmanager
-def runtime_root(root: Path):
+def runtime_root(root: Path, *, fresh=False):
     token = _runtime_root.set(Path(root).expanduser().resolve())
+    read = _read_existing.set(_read_existing.get() and not fresh)
     try:
         yield
     finally:
+        _read_existing.reset(read)
         _runtime_root.reset(token)
 
 
@@ -60,7 +63,7 @@ def record_attachment_file(*, request_id: str, flow_key: str, resource_key: str,
 
 
 def latest_attachment_file(request_id: str, flow_key: str, resource_key: str) -> dict[str, Any] | None:
-    if not is_enabled() or not db_path().exists():
+    if not _read_existing.get() or not is_enabled() or not db_path().exists():
         return None
     try:
         with _connect() as connection:

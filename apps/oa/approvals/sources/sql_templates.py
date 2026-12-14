@@ -169,6 +169,30 @@ SQL_TEMPLATES: dict[str, SqlTemplate] = {
         """,
         params=("request_id",), max_rows=2, timeout_sec=5,
     ),
+    "dealer_finance_current_node": SqlTemplate(
+        name="dealer_finance_current_node",
+        purpose="按申请及流程读取经销商临时退款或调账的实际节点",
+        sql="""
+            select r.requestid, r.workflowid, r.currentnodeid, r.currentnodetype, n.nodename
+            from ecology.workflow_requestbase r
+            left join ecology.workflow_nodebase n on n.id = r.currentnodeid
+            where r.requestid = :request_id and r.workflowid = :workflow_id
+        """,
+        params=("request_id", "workflow_id"), max_rows=2, timeout_sec=5,
+    ),
+    "dealer_finance_history": SqlTemplate(
+        name="dealer_finance_history",
+        purpose="保留指定临时退款或调账归档单原审批时点的意见",
+        sql="""
+            select l.logid, l.requestid, l.nodeid, l.logtype,
+                   l.operatedate, l.operatetime, length(l.remark) as remark_length, l.remark
+            from ecology.workflow_requestlog l
+            join ecology.workflow_requestbase r on r.requestid = l.requestid
+            where r.workflowid = :workflow_id and l.requestid = :request_id
+            order by l.logid
+        """,
+        params=("request_id", "workflow_id"), max_rows=1001, timeout_sec=10,
+    ),
     "overseas_invoice_attachment_fields": SqlTemplate(
         name="overseas_invoice_attachment_fields",
         purpose="按当前海外采购流程与精确明细身份核对上传发票空值",
@@ -176,6 +200,21 @@ SQL_TEMPLATES: dict[str, SqlTemplate] = {
             select m.requestid, d.id as detail_id, d.scfp
             from ecology.formtable_main_1295 m
             join ecology.formtable_main_1295_dt1 d on d.mainid = m.id
+            where m.requestid = :request_id
+              and d.id = :detail_id
+              and rownum <= 2
+        """,
+        params=("request_id", "detail_id"),
+        max_rows=2,
+        timeout_sec=5,
+    ),
+    "small_marketing_fee_attachment_fields": SqlTemplate(
+        name="small_marketing_fee_attachment_fields",
+        purpose="按当前小额市场费用流程与精确明细身份核对附件及发票引用空值",
+        sql="""
+            select m.requestid, d.id as detail_id, d.fj, d.glfp
+            from ecology.formtable_main_568 m
+            join ecology.formtable_main_568_dt1 d on d.mainid = m.id
             where m.requestid = :request_id
               and d.id = :detail_id
               and rownum <= 2
@@ -211,6 +250,23 @@ SQL_TEMPLATES: dict[str, SqlTemplate] = {
               and rownum <= 2
         """,
         params=("request_id", "detail_id"),
+        max_rows=2,
+        timeout_sec=5,
+    ),
+    "tpm_zero_byte_attachment": SqlTemplate(
+        name="tpm_zero_byte_attachment",
+        purpose="核对零字节 TPM 附件的申请、明细、文档和文件归属",
+        sql="""
+            select m.requestid, d.id as detail_id, di.docid, i.imagefileid, i.filesize
+            from ecology.imagefile i
+            join ecology.docimagefile di on di.imagefileid = i.imagefileid
+            join ecology.formtable_main_912_dt1 d
+              on instr(',' || replace(d.fj, ' ', '') || ',', ',' || to_char(di.docid) || ',') > 0
+            join ecology.formtable_main_912 m on m.id = d.mainid
+            where m.requestid = :request_id and i.imagefileid = :file_id
+              and rownum <= 2
+        """,
+        params=("request_id", "file_id"),
         max_rows=2,
         timeout_sec=5,
     ),

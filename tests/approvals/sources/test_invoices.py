@@ -315,6 +315,21 @@ def test_invoice_retry_does_not_repeat_other_invoice_reads(monkeypatch, persiste
     assert 'private' not in json.dumps(result)
 
 
+@pytest.mark.parametrize('number_matches', [True, False])
+def test_invoice_shared_with_an_exempt_detail_preserves_verified_source_paths(number_matches):
+    optional_number = INVOICE_NO if number_matches else '00000000000000000909'
+    workflow = workflow_with_invoices([[linked_invoice(invoice_no=optional_number)], [linked_invoice()]])
+    result = invoice_buyers.read_invoice_buyers(
+        RecordedInvoiceApi(workflow), workflow, invoice_client=RecordedInvoiceClient(),
+        include_evidence=True, exempt_detail_paths=frozenset({'detail[0].row[0]'}),
+    )
+    invoice, = result['invoice_evidence']['invoices']
+    expected = {'detail[0].row[1].field[0]'}
+    if number_matches:
+        expected.add('detail[0].row[0].field[0]')
+    assert set(invoice['source_field_paths']) == expected
+
+
 def test_invoice_failure_persists_safe_diagnostics_before_any_submission(tmp_path, recorded_invoice_http, monkeypatch):
     from apps.oa.approvals.operations import Approval
     from apps.oa.approvals.collection.case import CollectionFailure

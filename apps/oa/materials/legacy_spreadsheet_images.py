@@ -9,6 +9,12 @@ from xlrd.compdoc import CompDoc
 from openpyxl.utils import get_column_letter
 
 
+PICTURE = 0x08
+DROPDOWN = 0x14
+AUTO_FILTER_BEHAVIOR = 0x0301
+CONTROL_STYLE_PROPERTIES = {0x007f, 0x00bf, 0x03bf}
+
+
 def _records(data, *, office=False):
     data = memoryview(data)
     position = 0
@@ -94,14 +100,40 @@ def _blips(group):
     return images
 
 
-def _sheet_images(drawing, blips, name):
+def _object_type(content):
+    parts = list(_records(content))
+    if not parts or parts[0][1] != 0x15 or len(parts[0][3]) != 18:
+        raise ValueError('legacy_spreadsheet_object_unsupported')
+    kind, _, flags = struct.unpack_from('<HHH', parts[0][3])
+    kinds = [part[1] for part in parts]
+    if kind == DROPDOWN and flags & 0x100 and kinds == [0x15, 0x0c, 0x13]:
+        data = parts[2][3]
+        if len(parts[1][3]) != 20 or len(data) != 20:
+            raise ValueError('legacy_spreadsheet_object_incomplete')
+        formula_size, lines, _, behavior, edit_id = struct.unpack_from('<5H', data)
+        if formula_size or lines or behavior != AUTO_FILTER_BEHAVIOR or edit_id or any(data[16:]):
+            raise ValueError('legacy_spreadsheet_object_unsupported')
+        return kind
+    if kind != PICTURE or kinds != [0x15, 7, 8, 0]:
+        raise ValueError('legacy_spreadsheet_object_unsupported')
+    if len(parts[1][3]) != 2 or len(parts[2][3]) != 2 or parts[3][3]:
+        raise ValueError('legacy_spreadsheet_object_incomplete')
+    if struct.unpack('<H', parts[2][3])[0] & ~0x101:
+        raise ValueError('legacy_spreadsheet_object_unsupported')
+    return kind
+
+
+def _sheet_images(drawing, blips, name, object_types, filter_columns):
     images = []
+    objects = iter(object_types)
+    filter_cells = []
     for kind, _, content in _walk(drawing):
         if kind not in {0xf002, 0xf003, 0xf004, 0xf008, 0xf009, 0xf00a, 0xf00b, 0xf010, 0xf011}:
             raise ValueError('legacy_spreadsheet_shape_unsupported')
         if kind != 0xf004:
             continue
         properties, anchors, shapes, clients = [], [], [], []
+        filter_style_only = True
         for _, kind, options, value in _records(content, office=True):
             if kind == 0xf00a:
                 shapes.append((options >> 4, value))
@@ -112,6 +144,8 @@ def _sheet_images(drawing, blips, name):
                 complex_end = count * 6
                 for index in range(count):
                     property_id, number = struct.unpack_from('<HI', value, index * 6)
+                    if property_id not in CONTROL_STYLE_PROPERTIES:
+                        filter_style_only = False
                     property_type = property_id & 0x3fff
                     if property_type in {0x105, 0x380, 0x381}:
                         if property_id & 0x8000:
@@ -143,16 +177,33 @@ def _sheet_images(drawing, blips, name):
         flags = struct.unpack_from('<I', shape, 4)[0]
         if flags & 5 == 5 and not properties and not clients:
             continue
-        if shape_type != 75 or flags & 0x12 or len(properties) != 1 or len(anchors) != 1 or len(clients) != 1:
+        object_type = next(objects, None)
+        if flags & 0x12 or len(anchors) != 1 or len(clients) != 1:
             raise ValueError('legacy_spreadsheet_shape_unsupported')
-        index = properties[0]
-        if not 1 <= index <= len(blips) or blips[index - 1] is None or len(anchors[0]) != 18:
+        if len(anchors[0]) != 18:
             raise ValueError('legacy_spreadsheet_image_unresolved')
         _, col, _, row, _, end_col, _, end_row, _ = struct.unpack('<9H', anchors[0])
         if col > 255 or end_col > 255 or end_col < col or end_row < row:
             raise ValueError('legacy_spreadsheet_anchor_invalid')
+        if object_type == DROPDOWN:
+            if (shape_type != 201 or flags != 0xa00 or not filter_style_only or clients[0]
+                    or end_col != col + 1 or end_row != row + 1):
+                raise ValueError('legacy_spreadsheet_shape_unsupported')
+            filter_cells.append((row, col))
+            continue
+        if object_type != PICTURE or shape_type != 75 or len(properties) != 1:
+            raise ValueError('legacy_spreadsheet_shape_unsupported')
+        index = properties[0]
+        if not 1 <= index <= len(blips) or blips[index - 1] is None:
+            raise ValueError('legacy_spreadsheet_image_unresolved')
         image, suffix, _ = blips[index - 1]
         images.append((image, suffix, f'{name}!{get_column_letter(col + 1)}{row + 1}', index))
+    if next(objects, None) is not None or len(filter_cells) != filter_columns:
+        raise ValueError('legacy_spreadsheet_drawing_incomplete')
+    if filter_cells:
+        row, first = min(filter_cells)
+        if sorted(filter_cells) != [(row, first + i) for i in range(filter_columns)]:
+            raise ValueError('legacy_spreadsheet_anchor_invalid')
     return images
 
 
@@ -199,7 +250,8 @@ def images(path: Path):
     output = []
     for start, name in sheets:
         drawing = bytearray()
-        objects = 0
+        object_types = []
+        filter_columns = 0
         continuation = False
         for _, kind, _, content in sheet_records[start]:
             if kind == 0xa:
@@ -211,21 +263,15 @@ def images(path: Path):
                 continuation = False
             if kind in {0x7f, 0xe9, 0x866}:
                 raise ValueError('legacy_spreadsheet_image_unsupported')
-            if kind == 0x5d:
-                parts = list(_records(content))
-                if not parts or parts[0][1] != 0x15 or len(parts[0][3]) != 18 or struct.unpack_from('<H', parts[0][3])[0] != 8:
-                    raise ValueError('legacy_spreadsheet_object_unsupported')
-                if [part[1] for part in parts] != [0x15, 7, 8, 0]:
-                    raise ValueError('legacy_spreadsheet_object_unsupported')
-                if len(parts[1][3]) != 2 or len(parts[2][3]) != 2 or parts[3][3]:
+            if kind == 0x9d:
+                if filter_columns or len(content) != 2:
                     raise ValueError('legacy_spreadsheet_object_incomplete')
-                if struct.unpack('<H', parts[2][3])[0] & ~0x101:
-                    raise ValueError('legacy_spreadsheet_object_unsupported')
-                objects += 1
-        extracted = _sheet_images(drawing, blips, name)
-        if len(extracted) != objects:
-            raise ValueError('legacy_spreadsheet_drawing_incomplete')
-        output.extend(extracted)
+                filter_columns = struct.unpack('<H', content)[0]
+                if not 1 <= filter_columns <= 256:
+                    raise ValueError('legacy_spreadsheet_object_incomplete')
+            if kind == 0x5d:
+                object_types.append(_object_type(content))
+        output.extend(_sheet_images(drawing, blips, name, object_types, filter_columns))
         if len(output) > 1000:
             raise ValueError('spreadsheet_image_limit')
     references = Counter(index for _, _, _, index in output)

@@ -153,12 +153,13 @@ def build_plan(material: dict, recognition: dict) -> dict:
     invoices = recognition['invoices']
     _require(isinstance(invoices, list), 'invoice_recognition_invalid')
     originals = {a['resource_id']: a for a in material['attachments']}
+    rows = material['snapshot']['rows']
     if not originals:
         _require(not invoices, 'invoice_recognition_incomplete')
-        _require(any(row.get('invoice_empty_source') for row in material['snapshot']['rows']),
+        _require(any(row.get('invoice_empty_source') for row in rows),
                  'invoice_attachments_missing')
-        return {'updates': [], 'remark': '未上传发票，保留原字段并提交当前 RPA 节点。'}
-    by_id, updates, missing, errors = {}, [], [], []
+        return {'updates': [], 'remark': '本单未上传发票，发票字段保留原值。'}
+    by_id, updates, pending, errors, empty_rows = {}, [], [], [], []
     for invoice in invoices:
         _require(isinstance(invoice, dict) and set(invoice) == {'resource_id', 'sha256', 'currency', *FIELDS}, 'invoice_recognition_invalid')
         rid = invoice['resource_id']
@@ -201,7 +202,13 @@ def build_plan(material: dict, recognition: dict) -> dict:
     _require(set(by_id) == set(originals), 'invoice_recognition_incomplete')
     _require(all(len(entries) == 1 or None not in entries for entries in by_id.values()),
              'invoice_multiple_invoices_need_identity')
-    for row in material['snapshot']['rows']:
+    multiple_tables = len({row['table'] for row in rows}) > 1
+    for row in rows:
+        location = f'第{row["row"] + 1}行'
+        if multiple_tables:
+            location = f'明细表{row["table"] + 1}{location}'
+        if row.get('invoice_empty_source'):
+            empty_rows.append(location)
         if row['resource_ids']:
             sources = {}
             for rid in row['resource_ids']:
@@ -229,31 +236,30 @@ def build_plan(material: dict, recognition: dict) -> dict:
                 if name in parts[0]:
                     values[name] = parts[0][name]
                 else:
-                    missing.append(f'第{row["row"] + 1}行首张发票未列明{LABELS[name]}')
-            if any('fphm' not in part for part in parts):
-                missing.append(f'第{row["row"] + 1}行部分发票未列明发票号码')
+                    pending.append(f'{location}首张发票未列明{LABELS[name]}，原值保留')
             if 'fpje' not in values:
-                missing.append(f'第{row["row"] + 1}行发票金额未列明')
+                pending.append(f'{location}发票金额未列明，原值保留')
             selected = row['purchase_order']
+            selected_order = selected['value'].strip() if selected['read_status'] == 'present' else ''
+            if not selected_order and 'invoice_purchase_order' in values:
+                pending.append(f'{location}所选采购订单号待核')
             for index, part in enumerate(parts, 1):
-                prefix = f'第{row["row"] + 1}行第{index}张发票'
+                prefix = f'{location}第{index}张发票'
+                if 'fphm' not in part:
+                    pending.append(prefix + '未列明发票号码')
                 number = part.get('invoice_purchase_order')
                 if not number:
                     errors.append(prefix + '采购订单号为空')
-                elif selected['read_status'] != 'present' or not selected['value']:
-                    errors.append(prefix + '对应的人工所选采购订单号未确认')
-                elif number != selected['value'].strip():
-                    errors.append(prefix + f'采购订单号{number}与所选采购订单号{selected["value"]}不一致')
+                elif selected_order and number != selected_order:
+                    errors.append(prefix + f'采购订单号{number}与所选采购订单号{selected_order}不一致')
             _require(bool(values), 'invoice_no_recognized_fields')
             updates.append({'row_key': row['key'], 'values': {row['field_names'][name]: value for name, value in values.items()}})
-    remark = '已识别上传发票并回填可确认字段。'
-    if errors:
-        remark += '❌ ' + '；'.join(errors) + '。'
-    if missing:
-        remark += '；'.join(missing) + '，相应原值保留。'
-    if any(row.get('invoice_empty_source') for row in material['snapshot']['rows']):
-        remark += '无发票明细保留原字段。'
-    return {'updates': updates, 'remark': remark}
+    remarks = ['已回填可确认的发票字段。']
+    remarks.extend(f'❌ {error}。' for error in errors)
+    remarks.extend(f'⚠️ {issue}。' for issue in pending)
+    if empty_rows:
+        remarks.append(f'{"、".join(empty_rows)}未上传发票，发票字段保留原值。')
+    return {'updates': updates, 'remark': '\n'.join(remarks)}
 
 def patched_workflow(data: dict, snap: dict, plan: dict) -> dict:
     result = deepcopy(data)

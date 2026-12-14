@@ -7,12 +7,15 @@ import re
 import time
 from playwright.sync_api import Frame
 
-from apps.oa.approvals.sources.travel_browser import _CandidateSession, _browser_roots
+from apps.oa.approvals.sources.travel_browser import (
+    TRIP_BASE_API_PATH as BASE_PATH,
+    TRIP_EXPENSE_API_PATH as EXP_PATH,
+    _CandidateSession,
+    _browser_roots,
+)
 from apps.oa.approvals.sources.travel_invoices import TRAIN_DETAIL_PATH
 from apps.oa.approvals.sources.travel_evidence import sso_rejection
 
-BASE_PATH = "/fcecf/fcc/pcapi/COMM_B2G_LoadBxdBaseInfoDetails"
-EXP_PATH = "/fcecf/fcc/pcapi/COMM_B2G_LoadBxmxList"
 SUMMARY_PATH = "/fcecf/fcc/pcapi/COMM_B2G_LoadBxdJefo"
 ORDER_PATHS = {
     TRAIN_DETAIL_PATH,
@@ -98,7 +101,7 @@ def source_data(payloads, marker):
     facts = []
     for index, row in enumerate(rows):
         rid = str(row.get("id") or "")
-        if not rid or rid in seen or row.get("bxpch") != main["bxpch"]:
+        if not rid or rid in seen or row.get("bxpch") != main["bxpch"] or row.get("bxdh") not in (None, "", marker):
             raise ReadFailure("travel_source_row_binding_mismatch")
         seen.add(rid)
         for key, label in [
@@ -269,17 +272,23 @@ class ReadPage:
                     ["cwspbzje", *SUMMARY_FIELDS],
                 )
                 source_amount = (base.get("fkBxdKzb") or {}).get("cwspbzje")
-                matches = (
-                    number(source_amount) is not None
-                    and number(source_amount)
-                    == number(values["state"])
-                    == number(expected.get("cwspbzje"))
-                    and all(
-                        number(expected.get(k)) is not None
-                        and len(values["dom"][k]) == 1
-                        and number(values["dom"][k][0]) == number(expected[k])
-                        for k in ["cwspbzje", *SUMMARY_FIELDS]
+                state_amount = values.get("state")
+                summary_amount = expected.get("cwspbzje")
+                subsidy_dom = values["dom"]["cwspbzje"]
+                if all(amount in (None, "") for amount in (source_amount, state_amount, summary_amount)):
+                    subsidy_matches = len(subsidy_dom) == 1 and number(subsidy_dom[0]) == 0
+                else:
+                    subsidy_matches = (
+                        len(subsidy_dom) == 1
+                        and number(source_amount) is not None
+                        and number(source_amount) == number(state_amount) == number(subsidy_dom[0])
+                        and (summary_amount in (None, "") or number(summary_amount) == number(source_amount))
                     )
+                matches = subsidy_matches and all(
+                    number(expected.get(k)) is not None
+                    and len(values["dom"][k]) == 1
+                    and number(values["dom"][k][0]) == number(expected[k])
+                    for k in SUMMARY_FIELDS
                 )
                 fingerprint = json.dumps(values, sort_keys=True)
                 stable = (

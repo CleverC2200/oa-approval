@@ -560,7 +560,7 @@ def _useful_ofd_text(text: str) -> bool:
 
 def _ofd_texts(path: Path) -> List[str]:
     if not zipfile.is_zipfile(path):
-        raise ValueError("OFD不是有效ZIP容器")
+        raise ValueError("ofd_invalid_container")
     texts: List[str] = []
     total_bytes = 0
     with zipfile.ZipFile(path) as archive:
@@ -569,21 +569,23 @@ def _ofd_texts(path: Path) -> List[str]:
             for item in archive.infolist()
             if not item.is_dir() and item.filename.lower().endswith("content.xml")
         ]
+        if not content_members and not any(item.filename.lower() == "ofd.xml" for item in archive.infolist()):
+            raise ValueError("ofd_invalid_container")
         xml_members = content_members or [
             item
             for item in archive.infolist()
             if not item.is_dir() and item.filename.lower().endswith(".xml")
         ]
         if len(xml_members) > MAX_OFD_XML_FILES:
-            raise ValueError("OFD内部XML文件数量超过读取上限")
+            raise ValueError("ofd_xml_count_exceeded")
         for member in xml_members:
             total_bytes += int(member.file_size or 0)
             if total_bytes > MAX_OFD_XML_BYTES:
-                raise ValueError("OFD内部XML超过读取上限")
+                raise ValueError("ofd_xml_bytes_exceeded")
             try:
                 root = ET.fromstring(archive.read(member))
             except Exception:
-                continue
+                raise ValueError("ofd_xml_member_unreadable") from None
             for element in root.iter():
                 if content_members and _xml_local_name(element.tag) != "TextCode":
                     continue
@@ -649,8 +651,14 @@ def _ofd_key_text_tail(texts: List[str], existing: List[str]) -> List[str]:
 def ofd_invoice_fact(path: Path) -> Dict[str, Any]:
     texts = _ofd_texts(path)
     if not texts:
-        raise ValueError("OFD未抽取到文本内容")
-    invoice_id = _first_matching_text(texts, r"^\d{20}$")
+        raise ValueError("ofd_text_not_found")
+    invoice_id = ""
+    for text in texts:
+        labeled_number = re.fullmatch(r"发票号码\s*[:：]\s*([0-9]{20})", text)
+        if labeled_number:
+            invoice_id = labeled_number.group(1)
+            break
+    invoice_id = invoice_id or _first_matching_text(texts, r"^\d{20}$")
     companies = [
         text for text in texts if "公司" in text and not re.search(r"名称|识别号", text)
     ]
@@ -788,21 +796,36 @@ def _mpo_jpeg_frame(source: Path, image, index: int) -> bytes:
     image.seek(index)
     frame_offset = image.offset
     size = image.mpinfo[0xB002][index]['Size']
-    if size < 4 or size > source.stat().st_size - frame_offset:
+    file_size = source.stat().st_size
+    if size < 4 or size > file_size - frame_offset:
         raise ValueError('attachment_mpo_frame_invalid')
-    overlaps_next_frame = False
+    next_offset = None
+    verify_jpeg_boundary = False
     if index + 1 < image.n_frames:
         image.seek(index + 1)
         next_offset = image.offset
         image.seek(index)
-        overlaps_next_frame = frame_offset < next_offset < frame_offset + size
-        if overlaps_next_frame:
+        verify_jpeg_boundary = next_offset > frame_offset
+        if frame_offset < next_offset < frame_offset + size:
             size = next_offset - frame_offset
     with source.open('rb') as stream:
         stream.seek(frame_offset)
         raw = stream.read(size)
-    if len(raw) != size or not raw.startswith(b'\xff\xd8') or not raw.endswith(b'\xff\xd9'):
-        raise ValueError('attachment_mpo_frame_invalid')
+        if len(raw) == size and (frame := _independent_mpo_jpeg(raw, verify_jpeg_boundary)):
+            return frame
+        if next_offset is not None and frame_offset + size < next_offset <= file_size - 4:
+            stream.seek(next_offset)
+            if stream.read(2) == b'\xff\xd8':
+                stream.seek(frame_offset)
+                raw = stream.read(next_offset - frame_offset)
+                if len(raw) == next_offset - frame_offset and (frame := _independent_mpo_jpeg(raw, True)):
+                    return frame
+    raise ValueError('attachment_mpo_frame_invalid')
+
+
+def _independent_mpo_jpeg(raw: bytes, verify_jpeg_boundary: bool) -> bytes | None:
+    if not raw.startswith(b'\xff\xd8') or not raw.endswith(b'\xff\xd9'):
+        return None
     offset = 2
     while offset + 4 <= len(raw):
         start = offset
@@ -818,7 +841,7 @@ def _mpo_jpeg_frame(source: Path, image, index: int) -> bytes:
         if length < 2 or offset + length > len(raw):
             break
         if marker == 0xDA:
-            if not overlaps_next_frame or _jpeg_scan_ends_at_boundary(raw, offset + length):
+            if not verify_jpeg_boundary or _jpeg_scan_ends_at_boundary(raw, offset + length):
                 return raw
             break
         if marker == 0xE2 and raw[offset + 2:offset + 6] == b'MPF\0':
@@ -826,7 +849,7 @@ def _mpo_jpeg_frame(source: Path, image, index: int) -> bytes:
             offset = start
         else:
             offset += length
-    raise ValueError('attachment_mpo_frame_invalid')
+    return None
 
 
 def _convert_image(source: _ConversionSource, *, out_dir: Path) -> _ConversionResult:

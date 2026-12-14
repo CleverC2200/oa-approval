@@ -159,3 +159,183 @@ def test_cache_write_failure_does_not_change_download_result(tmp_path, monkeypat
     assert result.errors == ()
     assert result.items[0]["resource_id"] == "one"
     assert Path(result.items[0]["path"]).read_text() == "recorded evidence"
+
+
+@pytest.mark.parametrize("browser_only", [False, True])
+@pytest.mark.parametrize("transient", [False, True])
+def test_ofd_error_body_is_not_a_download_or_cached(tmp_path, monkeypatch, browser_only, transient):
+    from io import BytesIO
+    from zipfile import ZipFile
+    from apps.oa.approvals.collection import cache
+
+    monkeypatch.setenv("OA_FINANCE_PREAUDIT_CACHE_DB", str(tmp_path / "cache.sqlite3"))
+    error_body = '{"succ_flag":"0","error_msg":"查询失败，请稍后重试","timestamp":1}'.encode()
+    buffer = BytesIO()
+    with ZipFile(buffer, "w") as archive:
+        archive.writestr("Doc_0/Pages/Page_0/Content.xml", "<Page><TextCode>synthetic invoice body</TextCode></Page>")
+    good_body = buffer.getvalue()
+    calls = []
+    bad_paths = []
+
+    def obtain(resource, *, dest_dir, **_options):
+        calls.append(resource["id"])
+        path = dest_dir / resource["name"]
+        good = resource["id"] == "other" or (transient and calls.count("receipt") == 2)
+        path.write_bytes(good_body if good else error_body)
+        if not good:
+            bad_paths.append(path)
+        return Downloaded(path)
+
+    def direct(resource, **options):
+        return Unavailable() if browser_only else obtain(resource, **options)
+
+    result = download_resources(
+        [{"id": key, "name": f"{key}.ofd", "downloadUrl": f"/{key}"} for key in ("receipt", "other")],
+        sources=download_sources(direct, browser=obtain if browser_only else None),
+        dest_dir=tmp_path / "downloads", timeout_sec=1, allow_browser_download=True,
+        request_id="request", flow_key="travel_expense",
+    )
+
+    assert calls.count("receipt") == 2 and calls.count("other") == 1
+    assert all(path.read_bytes() == error_body for path in bad_paths)
+    cached = cache.latest_attachment_file("request", "travel_expense", "receipt")
+    if transient:
+        assert result.disposition == "complete" and not result.errors
+        assert cached and (tmp_path / "downloads" / cached["path"]).read_bytes() == good_body
+        recovered = next(item for item in result.items if item["resource_id"] == "receipt")
+        assert recovered["download_diagnostics"][0]["attempt"] == 1
+    else:
+        assert result.disposition == "partial" and not cached
+        assert [item["resource_id"] for item in result.items] == ["other"]
+        error, = result.errors
+        assert error.code == "attachment_source_query_failed"
+        assert [(row["stage"], row["file_ref"], row["attempt"]) for row in error.diagnostics] == [
+            ("attachment_download", "receipt", 1), ("attachment_download", "receipt", 2)]
+        assert all("error_msg" not in row for row in error.diagnostics)
+
+
+def test_cached_invalid_ofd_is_refetched_without_a_retry_for_unrecognized_bytes(tmp_path, monkeypatch):
+    from apps.oa.approvals.collection import cache
+
+    monkeypatch.setenv("OA_FINANCE_PREAUDIT_CACHE_DB", str(tmp_path / "cache.sqlite3"))
+    old = tmp_path / "previous.ofd"
+    old.write_bytes(b"not a ZIP")
+    cache.record_attachment_file(request_id="request", flow_key="travel_expense", resource_key="receipt",
+                                 entry_json={"path": str(old)})
+    calls = []
+
+    def direct(resource, *, dest_dir, **_options):
+        calls.append(resource["id"])
+        path = dest_dir / "fresh.ofd"
+        path.write_bytes(b"still not a ZIP")
+        return Downloaded(path)
+
+    result = download_resources(
+        [{"id": "receipt", "name": "receipt.ofd", "downloadUrl": "/receipt"}],
+        sources=download_sources(direct), dest_dir=tmp_path / "downloads",
+        timeout_sec=1, allow_browser_download=True, request_id="request", flow_key="travel_expense",
+        reuse_cache=True,
+    )
+
+    assert calls == ["receipt"]
+    assert not result.items
+    assert result.errors[0].diagnostics[0]["reason"] == "ofd_invalid_container"
+    assert old.read_bytes() == b"not a ZIP"
+
+
+@pytest.mark.parametrize("packaged", [False, True])
+def test_invalid_ofd_zip_is_never_published_to_cache(tmp_path, monkeypatch, packaged):
+    from io import BytesIO
+    from zipfile import ZipFile
+    from apps.oa.approvals.collection import cache
+
+    monkeypatch.setenv("OA_FINANCE_PREAUDIT_CACHE_DB", str(tmp_path / "cache.sqlite3"))
+    invalid_ofd = BytesIO()
+    with ZipFile(invalid_ofd, "w") as archive:
+        archive.writestr("ordinary.txt", "not an OFD")
+    archived = BytesIO()
+    with ZipFile(archived, "w") as archive:
+        archive.writestr("invoice.ofd", invalid_ofd.getvalue())
+        archive.writestr("notes.txt", "other evidence")
+
+    def direct(resource, *, dest_dir, **_options):
+        path = dest_dir / resource["name"]
+        path.write_bytes(archived.getvalue() if packaged else invalid_ofd.getvalue())
+        return Downloaded(path)
+
+    result = download_resources(
+        [{"id": "receipt", "name": "receipt.zip" if packaged else "receipt.ofd", "downloadUrl": "/receipt"}],
+        sources=download_sources(direct), dest_dir=tmp_path / "downloads",
+        timeout_sec=1, allow_browser_download=True, request_id="request", flow_key="travel_expense",
+    )
+
+    assert result.disposition == "partial" and not result.items
+    error, = result.errors
+    assert error.diagnostics[0]["reason"] == "ofd_invalid_container"
+    assert error.diagnostics[0]["stage"] == ("attachment_archive_child" if packaged else "attachment_download")
+    assert not cache.latest_attachment_file("request", "travel_expense", "receipt")
+
+
+def test_reused_archive_validates_newly_extracted_children(tmp_path, monkeypatch):
+    from zipfile import ZipFile
+
+    monkeypatch.setenv("OA_FINANCE_PREAUDIT_CACHE_DB", str(tmp_path / "cache.sqlite3"))
+
+    def direct(resource, *, dest_dir, **_options):
+        saved = dest_dir / resource["name"]
+        with ZipFile(saved, "w") as archive:
+            archive.writestr("notes.txt", "valid extracted material")
+        return Downloaded(saved)
+
+    def download(sources, *, reuse_cache=False):
+        return download_resources(
+            [{"id": "receipt", "name": "receipt.zip", "downloadUrl": "/receipt"}],
+            sources=sources, dest_dir=tmp_path / "downloads", timeout_sec=1, allow_browser_download=True,
+            request_id="request", flow_key="travel_expense", reuse_cache=reuse_cache,
+        )
+
+    first = download(download_sources(direct))
+    assert first.disposition == "complete"
+    with ZipFile(first.items[0]["path"], "w") as archive:
+        archive.writestr("fake.ofd", "not an OFD container")
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("cached archive should be revalidated rather than downloaded from the source")
+
+    second = download(download_sources(unexpected), reuse_cache=True)
+    assert second.disposition == "partial" and not second.items
+    assert second.errors[0].diagnostics[0]["reason"] == "ofd_invalid_container"
+
+
+@pytest.mark.parametrize("damage", ["crc", "deflate", "xml_encoding"])
+def test_ofd_with_a_corrupt_page_is_not_cached_as_readable(tmp_path, damage):
+    from io import BytesIO
+    from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile
+
+    buffer = BytesIO()
+    page = "Doc_0/Pages/Page_0/Content.xml"
+    first = "<Page><TextCode>FIRST</TextCode></Page>"
+    if damage == "xml_encoding":
+        first = '<?xml version="1.0" encoding="x-invalid"?>' + first
+    with ZipFile(buffer, "w", compression=ZIP_DEFLATED if damage == "deflate" else ZIP_STORED) as archive:
+        archive.writestr(page, first)
+        archive.writestr("Doc_0/Pages/Page_1/Content.xml", "<Page><TextCode>SECOND</TextCode></Page>")
+    broken = buffer.getvalue()
+    if damage == "crc":
+        broken = broken.replace(b"FIRST", b"THIRD")
+    if damage == "deflate":
+        offset = 30 + len(page)
+        broken = broken[:offset] + b"\xff" + broken[offset + 1:]
+
+    def direct(resource, *, dest_dir, **_options):
+        path = dest_dir / resource["name"]
+        path.write_bytes(broken)
+        return Downloaded(path)
+
+    result = download_resources(
+        [{"id": "receipt", "name": "receipt.ofd", "downloadUrl": "/receipt"}],
+        sources=download_sources(direct), dest_dir=tmp_path / "downloads",
+        timeout_sec=1, allow_browser_download=True,
+    )
+    assert result.disposition == "partial" and not result.items
+    assert result.errors[0].diagnostics[0]["reason"] == "ofd_xml_member_unreadable"
