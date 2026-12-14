@@ -617,7 +617,7 @@ def require_production_main(project=None):
 
 def serve(root, *, demo=False, workflows=None, limit=20, full=False, batch_size=None, request_ids=None,
           continue_from=None, retry_failed=False, retry_reviewed=False, recovery_request_ids=None,
-          review_slots=None, hourly=False, stopped_run_file=None):
+          review_slots=None, hourly=False, stopped_run_file=None, recover_auth_workflows=None):
     from apps.oa.approvals.operations import Approval
 
     if hourly:
@@ -660,7 +660,7 @@ def serve(root, *, demo=False, workflows=None, limit=20, full=False, batch_size=
                 started = approval.pending(workflows=workflows, batch_size=batch_size, request_ids=request_ids,
                                            continue_from=continue_from, retry_failed=retry_failed, retry_reviewed=retry_reviewed,
                                            recovery_request_ids=recovery_request_ids, review_slots=review_slots,
-                                           hourly=hourly)
+                                           hourly=hourly, recover_auth_workflows=recover_auth_workflows)
                 if reconciliation is not None:
                     receipt = travel_reconciliation.save(root, started['run_id'], reconciliation)
                     approval.store.record_travel_reconciliation(started['run_id'], receipt)

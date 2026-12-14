@@ -914,6 +914,7 @@ def _collect_case(
         **({'attachment_read_exception': attachment_scope} if attachment_scope is not None else {}),
         "schema_version": 1,
         "kind": "preaudit_material",
+        **({"current_node_id": str(workflow["currentNodeId"])} if workflow.get("currentNodeId") else {}),
         "request_id": str(request_id),
         "workflow_key": str(config.get("flow_key") or ""),
         "workflow_name": identity["workflow_name"],
