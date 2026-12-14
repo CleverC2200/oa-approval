@@ -22,6 +22,7 @@ def socket_path(root):
 def failure(error):
     code = str(error)
     return {'status': 'failed', 'error': code if re.fullmatch('[a-z][a-z0-9_]*', code) else type(error).__name__,
+            **({'auth_diagnostics': error.auth_diagnostics} if getattr(error, 'auth_diagnostics', None) else {}),
             **({'diagnostics_file': error.diagnostics_file} if getattr(error, 'diagnostics_file', None) else {}),
             **({'diagnostics_write_failed': True} if getattr(error, 'diagnostics_write_failed', False) else {})}
 

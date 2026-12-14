@@ -8,7 +8,11 @@
 
 工作树外私有配置中的 `OA_APP_PUBLIC_KEY` 保存与 `OA_BASE_URL`、`OA_APP_ID`、`OA_APP_SECRET` 配套的 Base64 DER 服务端公钥，不含 PEM 头尾。已有应用从原注册回执或经授权只读核对的 `ECOLOGY_BIZ_EC.SERVER_PUBLIC_KEY` 取得，`SECRIT` 须与既有配置一致。缺少或无效时返回 `oa_auth_configuration_invalid` 或 `oa_auth_encryption_failed`。管理员更换注册材料后须整组更新配置，不从失败响应自动覆盖配置。2026-10-24 已只读核对当前应用唯一注册记录、公钥存在及 secret 一致，未调用注册或令牌接口。
 
-认证采集失败沿用 `collection-error.json`，只记录阶段、固定原因码、公钥指纹、异常类型及可用 HTTP/API 状态。配置、密文、令牌和原始响应消息不进入报告。离线测试通过不证明 OA 服务器已接受新认证链，真实令牌及业务验收须另按当前授权执行。
+令牌申请失败或重试恢复时，从审批 CLI 的 `auth_diagnostics` 读取调用阶段、原因和私有报告引用。按报告的 UTC 时间、阶段、状态码和公钥指纹对照 OA 与网关记录。报告保存在本轮根目录的 `auth-diagnostics/`，采集失败同时保留原采集诊断。禁止记录凭据、身份原值、密文、令牌、Cookie、请求头、原始响应及异常原文。
+
+只有请求发出前的临时域名解析失败或连接被拒才允许在令牌入口有界重试。超时、限流、服务异常或无法确认是否签发令牌时停止。调用方不得叠加重试或重放业务写入。写前停批沿用[写前鉴权中断](../../.agents/skills/oa-finance-preaudit/references/hourly-dispatch.md#写前鉴权中断)，未知写入只回查。
+
+[议题 #175](https://github.com/CleverC2200/oa-approval/issues/175) 仍需用实际故障对应的服务端证据核实超时和响应拒绝或缺失令牌的原因。离线测试或随后一次成功不能证明根因已消除。
 
 ## 流程智能预测
 

@@ -606,6 +606,16 @@ def test_default_overseas_write_uses_one_fresh_adapter_for_preflight_and_verific
         material_sha256=task['material_sha256'], recognition=recognition,
         review_assessment=completed_review(app, task['task_id']))
     assert repeated['review_id'] == preview['review_id']
+    with monkeypatch.context() as patch:
+        from apps.oa.approvals.sources.auth import AuthFailure
+
+        def unavailable(**kwargs):
+            raise AuthFailure('oa_auth_applytoken_failed', {'stage': 'applytoken'})
+
+        patch.setattr(overseas_invoice_api, 'build_api', unavailable)
+        with pytest.raises(AuthFailure):
+            app.submit(task['task_id'], confirm_write=True, allow_overseas=True)
+        assert not posts and not app.inspect(task['task_id'])['submissions']
     result = deliver_and_submit(app, task['task_id'], recognition=recognition, confirm_write=True, allow_overseas=True, review_assessment=completed_review(app, task['task_id']))
     assert result['status'] == 'submitted'
     assert result['fields_match'] is True

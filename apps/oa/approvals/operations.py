@@ -16,7 +16,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from apps.oa.approvals.collection import cache as attachment_cache
-from apps.oa.approvals import attachment_exception, auth_recovery, batch_materials, finance_precheck, flows, receipts, retention
+from apps.oa.approvals import attachment_exception, auth_diagnostics, auth_recovery, batch_materials, finance_precheck, flows, receipts, retention
 
 from apps.oa.approvals import overseas as business
 from apps.oa.approvals.collection.overseas import snapshot as overseas_snapshot
@@ -106,6 +106,7 @@ class Approval:
         self.configs = self.configs if self.configs is not None else flow.load_all_configs()
         return api.build_api(self.configs[0],source_policy=self.source_policy)
 
+    @auth_diagnostics.observed
     def pending(self, workflows=None, batch_size=None, request_ids=None, continue_from=None, retry_failed=False, retry_reviewed=False,
                 recovery_request_ids=None, review_slots=None, hourly=False, recover_auth_workflows=None):
         if recover_auth_workflows and (not hourly or not isinstance(recover_auth_workflows, list)):
@@ -167,6 +168,7 @@ class Approval:
             result["batch"] = json.loads(self.store.run(run)["summary_json"])["batch"]
         return result
 
+    @auth_diagnostics.observed
     def collect(self, run_id, *, expected_task_id=None, travel_read_exception=None,
                 attachment_read_exception=None, include_travel_order_invoices=False):
         from apps.oa.approvals import travel_exception
@@ -395,6 +397,7 @@ class Approval:
         return {'task_id': task_id, 'status': 'reviewed', 'review_id': review['id'],
                 'evidence_files': json.loads(review['delivery_json'])['assessment']['evidence_files']}
 
+    @auth_diagnostics.observed
     def submit(self, task_id, *, confirm_write=False, allow_overseas=False, run_id=None):
         with self._writer_lock(), auth_recovery.record_prewrite(self.store, task_id, confirm_write):
             task = self.store.get_task(task_id)
@@ -457,16 +460,17 @@ class Approval:
                 delivery = writer.prepare_transfer(task['request_id'], delivery)
             if task['auth_recovery_run_id'] == task['last_run_id']:
                 auth_recovery.verify_target(self._api(), task, material, matches[0])
+            if plan is not None:
+                if self.api is None and self.writer is None:
+                    from apps.oa.approvals.sources.overseas import build_api
+                    read_api = write_api = build_api(source_policy=self.source_policy)
+                else:
+                    read_api = self._api()
+                    write_api = self.writer if self.writer is not None else self.api
             submission = self.store.begin_submission(task_id,review["id"],
                 result={'delivery': delivery} if delivery is not None else None)
             try:
                 if plan is not None:
-                    if self.api is None and self.writer is None:
-                        from apps.oa.approvals.sources.overseas import build_api
-                        read_api = write_api = build_api(source_policy=self.source_policy)
-                    else:
-                        read_api = self._api()
-                        write_api = self.writer if self.writer is not None else self.api
                     result = submit_overseas(read_api,write_api,task["request_id"],material,plan,origins=self.source_policy.attachments)
                 elif delivery is not None and delivery['action'] == 'transfer':
                     result = writer.transfer_and_verify(task['request_id'], opinion, delivery)
@@ -483,11 +487,12 @@ class Approval:
             if delivery is not None:
                 result['delivery'] = delivery
             status = receipts.submission_status(result)
-            self.store.finish_submission(submission,status,result)
+            self.store.finish_submission(submission, status, result | auth_diagnostics.receipt())
             if status == "submitted":
                 result["cleanup"] = retention.cleanup(self.store, execute=True, task_id=task_id)
             return {"task_id":task_id,"review_id":review["id"],"status":status,**result}
 
+    @auth_diagnostics.observed
     def postcheck(self, task_id, *, confirmation_note=None, expected_submission_id=None):
         if confirmation_note is not None and (not isinstance(confirmation_note, str) or not confirmation_note.strip()):
             raise ValueError('confirmation_note_required')
@@ -514,7 +519,7 @@ class Approval:
                 result = verify(self._api(), task['request_id'], sent_review['opinion'],
                     submission['started_at'], delivery)
                 status = receipts.submission_status(result)
-                self.store.finish_submission(submission['id'], status, result)
+                self.store.finish_submission(submission['id'], status, result | auth_diagnostics.receipt())
                 if status == 'submitted':
                     result['cleanup'] = retention.cleanup(self.store, execute=True, task_id=task_id)
                 return {'task_id': task_id, 'status': status, **result}
@@ -564,7 +569,7 @@ class Approval:
                 if status == 'unknown':
                     result.update({key: original_result[key] for key in ('failure_code', 'response_code')
                                    if key in original_result})
-            self.store.finish_submission(submission["id"],status,result)
+            self.store.finish_submission(submission["id"], status, result | auth_diagnostics.receipt())
             if status == "submitted":
                 result["cleanup"] = retention.cleanup(self.store, execute=True, task_id=task_id)
             return {"task_id":task_id,"status":status,**result}
