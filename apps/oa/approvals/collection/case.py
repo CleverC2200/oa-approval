@@ -16,7 +16,7 @@ from apps.oa.approvals import flows as flow
 from apps.oa.approvals.sources import invoices as invoice_buyers
 from apps.oa.approvals.sources import invoice_titles
 from apps.oa.approvals.collection import invoice_originals
-from apps.oa.approvals.sources import official_sql
+from apps.oa.approvals.sources import official_sql, originals
 from apps.oa.runtime import control as runtime_control
 from apps.oa.approvals.sources import travel as travel_orders
 from apps.oa.approvals.sources import travel_invoices
@@ -83,6 +83,8 @@ class CollectionFailure(RuntimeError):
                 elif key == 'elapsed_ms' and type(value) is int and 0 <= value <= 900_000:
                     kept[key] = value
                 elif key == 'response_shape' and isinstance(value, str) and value in invoice_titles.RESPONSE_SHAPES:
+                    kept[key] = value
+                elif key == 'invoice_body_shape' and isinstance(value, str) and value in originals.CLOUD_BODY_SHAPES:
                     kept[key] = value
                 elif key in {'response_bytes_read', 'widget_url_count', 'session_count'}:
                     if type(value) is int and 0 <= value <= invoice_titles.MAX_RESPONSE_BYTES + 1:

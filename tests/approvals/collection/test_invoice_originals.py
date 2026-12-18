@@ -95,7 +95,8 @@ def original_transport(monkeypatch, tmp_path):
                 return _NoCloudRedirect().redirect_request(request, None, 302, '', {}, 'https://other.invalid/collect')
             if state.after_cloud_download:
                 state.after_cloud_download()
-            response = Response(state.cloud_pdf or b'{"actionMsg":{"code":"denied"}}', request.full_url)
+            body = state.cloud_pdf if state.cloud_pdf is not None else b'{"actionMsg":{"code":"denied"}}'
+            response = Response(body, request.full_url)
             response.headers.update(state.cloud_headers)
             return response
         elif path == '/api/hrm/login/getAccountList':
@@ -1322,6 +1323,55 @@ def test_failed_mixed_original_batch_never_publishes_cache(
     assert all(Path(item['path']).read_bytes() == state.pdf for item in files)
     assert b'session=fixed' not in b''.join(path.read_bytes() for path in destination.rglob('*') if path.is_file())
 
+@pytest.mark.parametrize('transport', ['original_transport', 'page_original'])
+@pytest.mark.parametrize('body,shape', [
+    (b'', 'empty'),
+    (b' \r\n {"message":"private-body-value"}', 'json_like'),
+    (b'\xef\xbb\xbf<!DOCTYPE HTML><title>private-body-value</title>', 'markup_like'),
+    (b'\x1f\x8bprivate-body-value', 'gzip_marker'),
+    (b'PK\x03\x04private-body-value', 'zip_marker'),
+    (b'\xff\xd8\xffprivate-body-value', 'jpeg_marker'),
+    (b'\x89PNG\r\n\x1a\nprivate-body-value', 'png_marker'),
+    (b'bad preamble %PDF-1.7 private-body-value', 'pdf_marker'),
+    (b'private-body-value', 'unknown'),
+])
+def test_failed_cloud_original_records_only_safe_body_shape(request, tmp_path, transport, body, shape):
+    state = request.getfixturevalue(transport)
+    state.still_denied = True
+    state.cloud_pdf = body
+    state.cloud_headers['Content-Type'] = 'application/pdf; private-header-value'
+    state.client.pending_rows = lambda: [{
+        'request_id': '101', 'workflow_key': CONFIG['flow_key'],
+        'received_at': '2026-01-01 09:00:00', 'operator_id': 'tester',
+    }]
+    root = tmp_path / 'runtime'
+    app = Approval(root, api=state.client, configs=[CONFIG], source_policy=POLICY)
+    try:
+        pending = app.pending()
+        task_id = pending['tasks'][0]['id']
+        with pytest.raises(RuntimeError, match='^attachment_content_incomplete$'):
+            app.collect(pending['run_id'], expected_task_id=task_id)
+
+        inspection = app.inspect(task_id)
+        assert inspection['task']['status'] == 'failed' and not inspection['task']['material_file']
+        assert not inspection['submissions']
+        report = root / 'collection-errors' / pending['run_id'] / f'{task_id}.json'
+        receipt = report.read_text()
+        diagnostic, = json.loads(receipt)['diagnostics']
+        assert diagnostic == inspection['collection_failure']['diagnostics'][0]
+        assert diagnostic.pop('elapsed_ms') >= 0
+        assert diagnostic == {
+            'stage': 'invoice_original_download', 'reason': 'cloud_signature_mismatch',
+            'source': 'invoice_cloud', 'source_path': 'invoice_evidence.invoices[0]',
+            'http_status': 200, 'invoice_body_shape': shape,
+        }
+        assert sum(route == '/invoiceApi/file/download' for route, _, _ in state.requests) == 1
+        for private_value in ('private-body-value', 'private-header-value', 'synthetic-token', '9001', '8001'):
+            assert private_value not in receipt
+    finally:
+        app.store.connection.close()
+
+
 @pytest.mark.parametrize('failure,reason', [
     ('json', 'cloud_signature_mismatch'),
     ('truncated', 'cloud_length_mismatch'),
@@ -1349,6 +1399,7 @@ def test_cloud_incomplete_original_preserves_safe_failure_diagnostics(
     assert diagnostic == {
         'stage': 'invoice_original_download', 'reason': reason, 'source': 'invoice_cloud',
         'source_path': 'invoice_evidence.invoices[0]',
+        **({'http_status': 200, 'invoice_body_shape': 'json_like'} if failure == 'json' else {}),
     }
     assert 'synthetic-token' not in json.dumps(caught.value.diagnostics)
     assert not list((tmp_path / 'prepared').rglob('*.png'))
