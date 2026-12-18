@@ -11,6 +11,7 @@ from openpyxl.utils import get_column_letter
 
 PICTURE = 0x08
 DROPDOWN = 0x14
+HEADER_FOOTER_PICTURE = 0x866
 AUTO_FILTER_BEHAVIOR = 0x0301
 CONTROL_STYLE_PROPERTIES = {0x007f, 0x00bf, 0x03bf}
 
@@ -56,6 +57,23 @@ def _walk(data, depth=0):
         yield kind, options, content
         if options & 15 == 15:
             yield from _walk(content, depth + 1)
+
+
+def _header_footer_metadata_only(content):
+    if (not 14 <= len(content) <= 8224 or content[:12] != struct.pack('<H10x', HEADER_FOOTER_PICTURE)
+            or content[12] & 7 != 2 or content[13]):
+        return False
+    containers = list(_records(content[14:], office=True))
+    if [(kind, options) for _, kind, options, _ in containers] != [(0xf000, 0xf)]:
+        return False
+    children = list(_records(containers[0][3], office=True))
+    if [(kind, options) for _, kind, options, _ in children] != [(0xf006, 0), (0xf11e, 0x40)]:
+        return False
+    drawing_ids, split_colors = (entry[3] for entry in children)
+    if len(drawing_ids) < 16 or len(split_colors) != 16:
+        return False
+    clusters = struct.unpack_from('<I', drawing_ids, 4)[0]
+    return clusters >= 1 and len(drawing_ids) == 16 + (clusters - 1) * 8
 
 
 def _blips(group):
@@ -217,9 +235,15 @@ def images(path: Path):
     global_records, global_end = _substream(workbook, 0, 5)
     sheets, group = [], bytearray()
     continuation = False
+    header_footer_group_seen = False
+    previous_kind = None
     for _, kind, _, content in global_records:
-        if kind in {0x2f, 0x7f, 0xe9, 0xec, 0x866}:
+        if kind in {0x2f, 0x7f, 0xe9, 0xec} or kind == 0x3c and previous_kind == HEADER_FOOTER_PICTURE:
             raise ValueError('legacy_spreadsheet_image_unsupported')
+        if kind == HEADER_FOOTER_PICTURE:
+            if header_footer_group_seen or not _header_footer_metadata_only(content):
+                raise ValueError('legacy_spreadsheet_image_unsupported')
+            header_footer_group_seen = True
         if kind == 0x85:
             if len(content) < 8 or content[5] != 0 or content[7] not in {0, 1}:
                 raise ValueError('legacy_spreadsheet_sheet_unsupported')
@@ -233,6 +257,7 @@ def images(path: Path):
             continuation = True
         else:
             continuation = False
+        previous_kind = kind
     starts = [start for start, _ in sheets]
     if not sheets or len(sheets) > 1000 or len(set(starts)) != len(starts) or min(starts) != global_end:
         raise ValueError('legacy_spreadsheet_sheet_ownership_incomplete')
@@ -261,7 +286,7 @@ def images(path: Path):
                 continuation = True
             else:
                 continuation = False
-            if kind in {0x7f, 0xe9, 0x866}:
+            if kind in {0x7f, 0xe9, HEADER_FOOTER_PICTURE}:
                 raise ValueError('legacy_spreadsheet_image_unsupported')
             if kind == 0x9d:
                 if filter_columns or len(content) != 2:
