@@ -9,12 +9,21 @@ import re
 
 
 from apps import json_artifact
+from apps.oa.runtime import control
 
 
 SUBJECT = "终端建设费-终端形象制作费"
 REFERENCE_PATH = Path("reference/tpm-price-reference.json")
 SHEET = "参考报价单"
 HEADERS = ("材料名称", "材料编码", "材质说明/要求", "单位", "未税指导价（元）", "含税指导价（元，1%）")
+
+
+def catalog_path(root: Path) -> Path:
+    root = Path(root).expanduser().resolve()
+    runtime = control.RUNTIME_ROOT.resolve()
+    if root == runtime / "hourly-preaudit":
+        root = runtime
+    return root / REFERENCE_PATH
 
 
 def applies(material: dict) -> bool:
@@ -131,7 +140,7 @@ def evidence_gap(item: dict, material: dict) -> str | None:
 
 def import_workbook(source: Path, *, root: Path) -> dict:
     catalog = read_workbook(source)
-    destination = Path(root).expanduser().resolve() / REFERENCE_PATH
+    destination = catalog_path(root)
     destination.parent.mkdir(parents=True, exist_ok=True)
     json_artifact.write_json_atomic(destination, catalog, indent=2)
     return {"status": "imported", "row_count": len(catalog["rows"]), "path": str(destination)}

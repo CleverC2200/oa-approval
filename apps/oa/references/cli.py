@@ -10,7 +10,8 @@ from apps.oa.runtime import control
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description='Import approved local reference data.')
-    parser.add_argument('--root', type=Path, default=None)
+    parser.add_argument('--root', type=Path, default=None,
+                        help='The default runtime and its hourly-preaudit directory share one TPM catalog. Other roots are isolated.')
     commands = parser.add_subparsers(dest='operation', required=True)
     tpm = commands.add_parser('import-tpm', help='Import the approved TPM price workbook into the selected root.')
     tpm.add_argument('source', type=Path)
