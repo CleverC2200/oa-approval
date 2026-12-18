@@ -24,6 +24,16 @@ from apps.oa.runtime import control, files
 
 _MAX_ORIGINAL_BYTES = 50 * 1024 * 1024
 CLOUD_DOWNLOAD_URL = "https://api.mypiaojia.com/invoiceApi/file/download"
+_ORIGINAL_SIGNATURES = {'pdf': b'%PDF-', 'jpg': b'\xff\xd8\xff', 'png': b'\x89PNG\r\n\x1a\n'}
+_CLOUD_BODY_PREFIXES = {
+    'jpeg_marker': (_ORIGINAL_SIGNATURES['jpg'],),
+    'png_marker': (_ORIGINAL_SIGNATURES['png'],),
+    'gzip_marker': (b'\x1f\x8b',),
+    'zip_marker': (b'PK\x03\x04', b'PK\x05\x06'),
+    'json_like': (b'{', b'['),
+    'markup_like': (b'<',),
+}
+CLOUD_BODY_SHAPES = frozenset(_CLOUD_BODY_PREFIXES) | {'empty', 'pdf_marker', 'unknown'}
 
 
 @dataclass(frozen=True, slots=True)
@@ -33,7 +43,7 @@ class OriginalContext:
 
 
 def _has_original_signature(body: bytes, file_type: str | None) -> bool:
-    signature = {'jpg': b'\xff\xd8\xff', 'png': b'\x89PNG\r\n\x1a\n'}.get(file_type, b'%PDF-')
+    signature = _ORIGINAL_SIGNATURES.get(file_type, _ORIGINAL_SIGNATURES['pdf'])
     if body.startswith(signature):
         return True
     if file_type in {'jpg', 'png'} or b'%PDF-' not in body[:1024]:
@@ -45,6 +55,17 @@ def _has_original_signature(body: bytes, file_type: str | None) -> bool:
             return bool(document.is_pdf and not document.needs_pass and document.page_count)
     except (RuntimeError, ValueError):
         return False
+
+
+def _cloud_body_shape(body: bytes) -> str:
+    if not body:
+        return 'empty'
+    prefix = body[:1024]
+    start = prefix.removeprefix(b'\xef\xbb\xbf').lstrip()
+    for shape, signatures in _CLOUD_BODY_PREFIXES.items():
+        if start.startswith(signatures):
+            return shape
+    return 'pdf_marker' if _ORIGINAL_SIGNATURES['pdf'] in prefix else 'unknown'
 
 
 def _valid_official_page_pdf(body: bytes) -> bool:
@@ -295,7 +316,9 @@ class OriginalSources:
                     if len(body) > _MAX_ORIGINAL_BYTES:
                         reason = 'cloud_content_too_large'
                     elif not _has_original_signature(body, source.get('file_type')):
-                        reason = 'cloud_signature_mismatch'
+                        return _cloud_download_failure(
+                            "attachment_content_incomplete", "cloud_signature_mismatch", resource_id, started,
+                            http_status=response.getcode(), invoice_body_shape=_cloud_body_shape(body))
                     elif length is not None and len(body) != int(length):
                         reason = 'cloud_length_mismatch'
                     elif official_page_pdf and not _valid_official_page_pdf(body):
