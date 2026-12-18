@@ -67,7 +67,8 @@ def filter_records(defect):
     return records
 
 
-def legacy_book(path, *, defect=None, continued=False, named=False, shape_metadata=(), filters=False, pictures=True):
+def legacy_book(path, *, defect=None, continued=False, named=False, shape_metadata=(), filters=False, pictures=True,
+                global_records=b''):
     pixels = fitz.Pixmap(fitz.csRGB, fitz.IRect(0, 0, 8, 8), False)
     pixels.clear_with(255)
     png = pixels.tobytes('png')
@@ -121,17 +122,20 @@ def legacy_book(path, *, defect=None, continued=False, named=False, shape_metada
     bof = biff(0x809, struct.pack('<HHHHII', 0x600, 5, 0xdbb, 0x7cc, 0, 6))
     names = ['First', 'Second']
     bounds = [struct.pack('<IBBBB', 0, 0, 0, len(name), 0) + name.encode() for name in names]
+    if defect == 'header_footer_store':
+        global_records += header_footer_group(extra=store)
     group_records = biff(0xeb, drawings) if pictures else b''
     if continued:
         group_records = biff(0xeb, drawings[:101]) + biff(0x3c, drawings[101:])
-    globals_size = len(bof) + sum(4 + len(bound) for bound in bounds) + len(group_records) + 4
+    globals_size = len(bof) + sum(4 + len(bound) for bound in bounds) + len(global_records) + len(group_records) + 4
     position = globals_size
     for index, sheet in enumerate(sheets):
         bounds[index] = struct.pack('<I', position) + bounds[index][4:]
         position += len(sheet)
     if defect == 'duplicate_sheet_offset':
         bounds[1] = bounds[0][:4] + bounds[1][4:]
-    workbook = bof + b''.join(biff(0x85, bound) for bound in bounds) + group_records + biff(0xa) + b''.join(sheets)
+    workbook = (bof + b''.join(biff(0x85, bound) for bound in bounds) + global_records
+                + group_records + biff(0xa) + b''.join(sheets))
     path.write_bytes(compound(workbook))
     return png
 
@@ -224,6 +228,48 @@ def test_prepare_rejects_unread_picture_record_families(tmp_path, defect):
     source = tmp_path / 'unsupported.xls'
     legacy_book(source, defect=defect)
     result = prepare(files=[source], output_dir=tmp_path / 'prepared')
+    assert result['status'] == 'failed'
+    assert result['error_code'] == 'attachment_content_incomplete'
+
+
+def header_footer_group(*, extra=b'', flags=2, clusters=2):
+    drawing_ids = art(0xf006, struct.pack('<6I', 2048, clusters, 1, 1, 1, 1))
+    split_colors = art(0xf11e, bytes(16), instance=4)
+    group = art(0xf000, drawing_ids + extra + split_colors, version=15)
+    return biff(0x866, struct.pack('<H10xBB', 0x866, flags, 0) + group)
+
+
+def test_prepare_legacy_workbook_with_header_footer_drawing_metadata(tmp_path):
+    source = tmp_path / 'header-footer-metadata.xls'
+    png = legacy_book(source, global_records=header_footer_group())
+    original = source.read_bytes()
+
+    result = prepare(files=[source], output_dir=tmp_path / 'prepared')
+
+    assert result['status'] == 'complete'
+    material = json.loads(Path(result['material_file']).read_text())['prepared']
+    assert 'value' in str(material['structured_contents'][0]['key_text'])
+    assert [image['spreadsheet_cell'] for image in material['images']] == ['First!B3', 'Second!C4']
+    for image in material['images']:
+        assert Path(image['path']).read_bytes() == png
+        assert image['resource_id'] == 'local-1'
+        assert image['source_content_sha256'] == hashlib.sha256(original).hexdigest()
+    assert source.read_bytes() == original
+
+
+@pytest.mark.parametrize(('records', 'defect'), [
+    (b'', 'header_footer_store'),
+    (header_footer_group(flags=6), None),
+    (header_footer_group(clusters=3), None),
+    (header_footer_group() * 2, None),
+    (header_footer_group() + biff(0x3c, b'extra data'), None),
+])
+def test_prepare_rejects_unverified_header_footer_drawing_groups(tmp_path, records, defect):
+    source = tmp_path / 'unsupported.xls'
+    legacy_book(source, global_records=records, defect=defect)
+
+    result = prepare(files=[source], output_dir=tmp_path / 'prepared')
+
     assert result['status'] == 'failed'
     assert result['error_code'] == 'attachment_content_incomplete'
 
