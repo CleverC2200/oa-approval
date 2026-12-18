@@ -80,25 +80,66 @@ def test_import_preserves_price_column_units_and_source(tmp_path: Path) -> None:
     assert catalog["sheet"] == "参考报价单"
 
 
-def test_collect_includes_local_reference_in_frozen_material(tmp_path: Path) -> None:
+def _collect_reference(root: Path, *, hourly=False) -> Path:
     from apps.oa.approvals.operations import Approval
 
-    catalog = _catalog(tmp_path)
-    reference = tmp_path / prices.REFERENCE_PATH
-    reference.parent.mkdir()
-    reference.write_text(json.dumps(catalog))
     api = SimpleNamespace(pending_rows=lambda: [{"request_id": "101", "operator_id": "tester",
         "received_at": "2026-10-22 09:00:00", "workflow_key": "tpm_small_marketing_fee"}])
-    app = Approval(tmp_path, api=api, configs=[], collector=lambda request_id, **kwargs: {
+    app = Approval(root, api=api, configs=[], collector=lambda request_id, **kwargs: {
         **_material(), "request_id": request_id, "workflow_key": "tpm_small_marketing_fee",
         "resources": [], "prepared": {"images": [], "structured_contents": []}}, source_policy=POLICY)
-    task = app.collect(app.pending()["run_id"], expected_task_id=1)
-    frozen = json.loads(Path(task["material_file"]).read_text())["tpm_price_reference"]
+    try:
+        task = app.collect(app.pending(hourly=hourly)["run_id"], expected_task_id=1)
+        assert app.inspect(task["task_id"])["submissions"] == []
+        return Path(task["material_file"])
+    finally:
+        app.store.connection.close()
+
+
+@pytest.mark.parametrize("import_hourly", [False, True])
+def test_import_and_collection_share_one_production_catalog(tmp_path, monkeypatch, capsys, import_hourly):
+    from apps.oa.references.cli import main
+    from apps.oa.runtime import control
+
+    runtime = tmp_path / "runtime"
+    hourly = runtime / "hourly-preaudit"
+    monkeypatch.setattr(control, "RUNTIME_ROOT", runtime)
+    catalog = _catalog(tmp_path)
+    args = ["--root", str(hourly)] if import_hourly else []
+    assert main([*args, "import-tpm", str(tmp_path / "source.xlsx")]) == 0
+    reference = runtime / prices.REFERENCE_PATH
+    assert json.loads(capsys.readouterr().out)["path"] == str(reference)
+    stale = hourly / prices.REFERENCE_PATH
+    assert not stale.exists()
+    stale.parent.mkdir(parents=True)
+    stale.write_text("invalid")
+    material = _collect_reference(hourly, hourly=True)
+    frozen = json.loads(material.read_text())["tpm_price_reference"]
     assert frozen["status"] == "ready"
     assert frozen["rows"] == catalog["rows"]
     assert frozen["source_sha256"] == catalog["source_sha256"]
     assert frozen["catalog_sha256"] == hashlib.sha256(reference.read_bytes()).hexdigest()
-    assert app.inspect(task["task_id"])["submissions"] == []
+    manual = _collect_reference(runtime)
+    assert json.loads(manual.read_text())["tpm_price_reference"] == frozen
+    reference.write_text("invalid")
+    assert json.loads(material.read_text())["tpm_price_reference"] == frozen
+
+
+@pytest.mark.parametrize("status", ["ready", "not_configured", "unreadable"])
+def test_custom_hourly_root_keeps_its_own_catalog(tmp_path, monkeypatch, status):
+    from apps.oa.runtime import control
+
+    monkeypatch.setattr(control, "RUNTIME_ROOT", tmp_path / "runtime")
+    _catalog(tmp_path)
+    prices.import_workbook(tmp_path / "source.xlsx", root=control.RUNTIME_ROOT)
+    root = tmp_path / "isolated" / "hourly-preaudit"
+    if status != "not_configured":
+        prices.import_workbook(tmp_path / "source.xlsx", root=root)
+        assert (root / prices.REFERENCE_PATH).is_file()
+    if status == "unreadable":
+        (root / prices.REFERENCE_PATH).write_text("invalid")
+    material = _collect_reference(root)
+    assert json.loads(material.read_text())["tpm_price_reference"]["status"] == status
 
 
 @pytest.mark.parametrize("fault", ["negative", "nan", "duplicate", "missing_spec", "wrong_column"])

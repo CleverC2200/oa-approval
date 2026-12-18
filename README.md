@@ -132,6 +132,8 @@ printf '%s  %s\n' 'b6f17920b4240940461dac8ef4009891881ac44d2a5ead625ede2ec847218
 - [OA 接口合同](docs/agents/oa-api.md)
 - [海外回填规则](docs/overseas-invoice.md)
 
-参考报价导入后再采集 TPM 材料；未配置时材料明确记录缺口。完整测试、合成运行、真实模型和真实业务验收分别报告。没有独立授权时不调用真实业务接口。
+请在采集 TPM 材料前导入参考报价。正式预审的默认目录 `runtime` 和小时目录 `runtime/hourly-preaudit` 共用 `runtime/reference/tpm-price-reference.json`，从任一入口导入都会更新这份报价。其他自定义目录各自独立。未配置时材料会记录缺口，后续导入不改变已冻结的材料。
+
+完整测试、合成运行、真实模型和真实业务验收分别报告。没有独立授权时不调用真实业务接口。
 
 商旅账号或公司配置缺失的已授权交接，按[商旅 SSO 受限交接](.agents/skills/oa-finance-preaudit/references/travel-sso-handoff.md)配置私有授权。公开 `collect` 自动按单绑定，不需要临时包装器补参数；授权缺失时保持普通采集。完整流程回归入口为 `bash .codex/python.sh -m pytest -q tests/approvals/test_travel_sso_policy.py`。

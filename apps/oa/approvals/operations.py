@@ -215,9 +215,9 @@ class Approval:
                     if material.get("request_id") != task["request_id"] or material.get("workflow_key") != task["workflow_key"]:
                         raise ValueError("material_identity_changed")
                     if task["workflow_key"] == "tpm_small_marketing_fee":
-                        from apps.oa.references import tpm as tpm_price_reference
-                        if tpm_price_reference.applies(material):
-                            material["tpm_price_reference"] = tpm_price_reference.snapshot(self.root / tpm_price_reference.REFERENCE_PATH)
+                        from apps.oa.references import tpm
+                        if tpm.applies(material):
+                            material["tpm_price_reference"] = tpm.snapshot(tpm.catalog_path(self.root))
             rule = freeze_rules(task["workflow_key"],directory / "rules")
             material_file = directory / "material.json"
             material_file.write_text(encoded(material),encoding="utf-8")
