@@ -28,6 +28,7 @@ PAGE_PROBE_HELPER = Path(__file__).with_name("rpa_cdp_page_probe.js")
 class SessionFailure(StrEnum):
     MISSING_COOKIE = "missing_cookie"
     ACCOUNT_MISMATCH = "account_mismatch"
+    IDENTITY_UNCONFIRMED = "identity_unconfirmed"
     UNRECOGNIZED_REDIRECT = "unrecognized_redirect"
 
 

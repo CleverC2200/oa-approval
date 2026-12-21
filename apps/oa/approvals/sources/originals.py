@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic
 import urllib.error
@@ -240,13 +240,7 @@ class OriginalSources:
                 timeout_sec=timeout_sec,
             )
             if isinstance(outcome, Failed):
-                return Failed(
-                    DownloadError(
-                        outcome.error.code,
-                        f"{outcome.error.code}: 关联发票原件读取失败",
-                        outcome.error.diagnostics,
-                    )
-                )
+                return Failed(replace(outcome.error, message=f"{outcome.error.code}: 关联发票原件读取失败"))
             return outcome
         return first if isinstance(retried, Unavailable) else retried
 

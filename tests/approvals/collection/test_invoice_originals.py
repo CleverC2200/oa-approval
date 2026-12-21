@@ -333,23 +333,19 @@ def test_official_page_pdf_failure_cannot_prepare_an_invoice(page_original, tmp_
     assert '/weaver/weaver.file.FileDownload' not in routes
 
 
-@pytest.mark.parametrize('scenario,code,session_failure,stage,cloud_reads', [
-    ('empty_cookie', 'rpa_session_invalid', 'missing_cookie', 'verification', 0),
-    ('account_mismatch', 'rpa_session_invalid', 'account_mismatch', 'verification', 0),
-    ('unknown_redirect', 'rpa_session_invalid', 'unrecognized_redirect', 'verification', 0),
-    ('login_redirect', 'oa_session_expired', None, 'verification', 0),
-    ('denial_redirect', 'attachment_access_denied', None, 'verification', 0),
-    ('account_changed_after_download', 'rpa_session_invalid', 'account_mismatch', 'download', 1),
+@pytest.mark.parametrize('scenario,code,session_failure', [
+    ('empty_cookie', 'rpa_session_invalid', 'missing_cookie'),
+    ('account_mismatch', 'rpa_session_invalid', 'account_mismatch'),
+    ('unknown_redirect', 'rpa_session_invalid', 'unrecognized_redirect'),
+    ('login_redirect', 'oa_session_expired', None),
+    ('denial_redirect', 'attachment_access_denied', None),
 ])
-def test_invoice_original_session_failure_receipt(page_original, tmp_path, monkeypatch,
-                                                  scenario, code, session_failure, stage, cloud_reads):
+def test_invoice_original_session_failure_receipt(page_original, tmp_path, monkeypatch, scenario, code, session_failure):
     state = page_original
     if scenario == 'empty_cookie':
         monkeypatch.setattr(remote.DownloadTransfer, '_rpa_cookie_header', lambda *_a, **_kw: '')
     elif scenario == 'account_mismatch':
         state.actor = 'private-account-id'
-    elif scenario == 'account_changed_after_download':
-        state.after_cloud_download = lambda: setattr(state, 'actor', 'private-account-id')
     else:
         redirect_path = {
             'unknown_redirect': '/session-transition',
@@ -358,6 +354,54 @@ def test_invoice_original_session_failure_receipt(page_original, tmp_path, monke
         }[scenario]
         state.account_redirect = f'https://oa.example.test{redirect_path}?id=private-redirect-id'
 
+    assert_session_receipt(state, tmp_path, session_failure, code=code)
+    if scenario == 'empty_cookie':
+        assert not any(route == '/api/hrm/login/getAccountList' for route, _, _ in state.requests)
+
+
+@pytest.mark.parametrize('transport', ['original_transport', 'page_original'])
+@pytest.mark.parametrize('session_failure', ['account_mismatch', 'unrecognized_redirect', 'identity_unconfirmed'])
+def test_session_failure_after_cloud_download(request, tmp_path, transport, session_failure):
+    state = request.getfixturevalue(transport)
+    state.still_denied = True
+    state.cloud_pdf = state.pdf
+    if session_failure == 'account_mismatch':
+        state.after_cloud_download = lambda: setattr(state, 'actor', 'private-account-id')
+    elif session_failure == 'unrecognized_redirect':
+        redirect = 'https://oa.example.test/transition?id=private-redirect-id'
+        state.after_cloud_download = lambda: setattr(state, 'account_redirect', redirect)
+    else:
+        state.after_cloud_download = lambda: setattr(state, 'account_data', {})
+
+    assert_session_receipt(state, tmp_path, session_failure, stage='download', cloud_reads=1)
+    routes = [route for route, _, _ in state.requests]
+    assert routes.count('/weaver/weaver.file.FileDownload') == (2 if transport == 'original_transport' else 0)
+
+
+@pytest.mark.parametrize('account_data,session_failure', [
+    ({}, 'identity_unconfirmed'),
+    ({'userid': '  '}, 'identity_unconfirmed'),
+    ({'userid': ' 77 '}, 'identity_unconfirmed'),
+    ({'userid': ['private-account-id']}, 'identity_unconfirmed'),
+    ({'userid': '77', 'accountlist': 'invalid'}, 'identity_unconfirmed'),
+    ({'userid': '77', 'accountlist': [{'iscurrent': 1}]}, 'identity_unconfirmed'),
+    ({'userid': '77', 'accountlist': [
+        {'userid': '77', 'iscurrent': 1}, {'userid': 'private-account-id', 'iscurrent': 1},
+    ]}, 'identity_unconfirmed'),
+    ({'userid': '77', 'accountlist': [{'userid': 'private-account-id', 'iscurrent': 1}]}, 'account_mismatch'),
+])
+def test_session_receipt_requires_a_unique_account_for_mismatch(page_original, tmp_path, account_data, session_failure):
+    page_original.account_data = account_data
+    assert_session_receipt(page_original, tmp_path, session_failure)
+
+
+def test_session_receipt_requires_configured_identity(page_original, tmp_path, monkeypatch):
+    monkeypatch.setattr(auth, 'env', lambda key, default='': default)
+    assert_session_receipt(page_original, tmp_path, 'identity_unconfirmed')
+
+
+def assert_session_receipt(state, tmp_path, session_failure, *, code='rpa_session_invalid',
+                           stage='verification', cloud_reads=0):
     state.client.pending_rows = lambda: [{
         'request_id': '101', 'workflow_key': CONFIG['flow_key'],
         'received_at': '2026-01-01 09:00:00', 'operator_id': 'tester',
@@ -384,8 +428,6 @@ def test_invoice_original_session_failure_receipt(page_original, tmp_path, monke
             **({'session_failure': session_failure} if session_failure else {}),
         }
         assert sum(route == '/invoiceApi/file/download' for route, _, _ in state.requests) == cloud_reads
-        if scenario == 'empty_cookie':
-            assert not any(route == '/api/hrm/login/getAccountList' for route, _, _ in state.requests)
         for private_value in ('private-account-id', 'private-redirect-id', 'session=fixed', 'synthetic-token'):
             assert private_value not in receipt
     finally:
