@@ -10,13 +10,16 @@ from apps.oa.approvals.sources import browser_session as rpa_session
 from apps.oa.approvals.sources import http as safe_http
 from apps.oa.runtime import control as runtime_control
 from apps.oa.approvals.sources.download_errors import detect_oa_download_fail_code
-from apps.oa.approvals.sources.travel_read_auth import ACCOUNT_PATH, verified_identity
+from apps.oa.approvals.sources.travel_read_auth import ACCOUNT_PATH, current_account, verified_identity
 
 
 class _DocumentContextRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        failure = detect_oa_download_fail_code(newurl) or rpa_session.RPA_SESSION_INVALID_CODE
-        raise rpa_session.RpaSessionError(failure, '原生文档接口发生重定向')
+        failure = detect_oa_download_fail_code(newurl)
+        raise rpa_session.RpaSessionError(
+            failure or rpa_session.RPA_SESSION_INVALID_CODE, '原生文档接口发生重定向',
+            session_failure=None if failure else rpa_session.SessionFailure.UNRECOGNIZED_REDIRECT,
+        )
 
 
 def accepts(resource: dict, url: str, *, base_url: str) -> bool:
@@ -55,10 +58,19 @@ def verify_account(*, base_url: str, cookie: str, timeout_sec: int, check_curren
     expected_user = auth.env("OA_UID")
     matches = (verified_identity(account, expected_user) if check_current_account_list
                else bool(expected_user and isinstance(data, dict) and str(data.get("userid") or "") == expected_user))
-    if not matches:
-        raise rpa_session.RpaSessionError(
-            rpa_session.RPA_SESSION_INVALID_CODE, "RPA 文档读取账号与配置不一致"
-        )
+    if matches:
+        return
+    identity = current_account(account) if check_current_account_list else data
+    user_id = identity.get("userid") if isinstance(identity, dict) else None
+    if not cookie:
+        failure = rpa_session.SessionFailure.MISSING_COOKIE
+    elif expected_user and type(user_id) in (str, int) and str(user_id).strip() not in ("", expected_user):
+        failure = rpa_session.SessionFailure.ACCOUNT_MISMATCH
+    else:
+        failure = rpa_session.SessionFailure.IDENTITY_UNCONFIRMED
+    raise rpa_session.RpaSessionError(
+        rpa_session.RPA_SESSION_INVALID_CODE, "RPA 文档读取账号核验失败", session_failure=failure,
+    )
 
 
 def verify(resource: dict, url: str, *, base_url: str, document_id: str,

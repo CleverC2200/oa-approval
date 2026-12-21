@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic
 import urllib.error
@@ -201,7 +201,7 @@ class OriginalSources:
             try:
                 verified = self._verify(context, checked, timeout_sec=timeout_sec, initialize=True)
             except browser_session.RpaSessionError as error:
-                return Failed(DownloadError(error.code, error.code))
+                return Failed(DownloadError(error.code, error.code, session_failure=error.session_failure))
             if not verified:
                 return Failed(DownloadError('resource_ownership_untrusted', 'resource_ownership_untrusted'))
             return self._cloud(context, checked, dest=dest_dir / deterministic_filename(resource),
@@ -219,7 +219,9 @@ class OriginalSources:
                 context, checked, timeout_sec=timeout_sec, initialize=True
             )
         except browser_session.RpaSessionError as error:
-            return Failed(DownloadError(error.code, f"{error.code}: {error}"))
+            return Failed(DownloadError(
+                error.code, f"{error.code}: {error}", session_failure=error.session_failure,
+            ))
         if not initialized:
             return first
         if control.stop_requested():
@@ -238,13 +240,7 @@ class OriginalSources:
                 timeout_sec=timeout_sec,
             )
             if isinstance(outcome, Failed):
-                return Failed(
-                    DownloadError(
-                        outcome.error.code,
-                        f"{outcome.error.code}: 关联发票原件读取失败",
-                        outcome.error.diagnostics,
-                    )
-                )
+                return Failed(replace(outcome.error, message=f"{outcome.error.code}: 关联发票原件读取失败"))
             return outcome
         return first if isinstance(retried, Unavailable) else retried
 
@@ -360,7 +356,7 @@ class OriginalSources:
                 else "attachment_download_failed"
             )
         except browser_session.RpaSessionError as error:
-            code = error.code
+            return Failed(DownloadError(error.code, error.code, session_failure=error.session_failure))
         except ValueError as error:
             code = (
                 str(error)

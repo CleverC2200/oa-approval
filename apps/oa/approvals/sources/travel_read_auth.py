@@ -19,20 +19,23 @@ class ApiSessionError(ValueError):
         self.code = code
 
 
-def verified_identity(payload, expected_uid):
+def current_account(payload) -> dict | None:
     data = payload.get("data", {}) if isinstance(payload, dict) else {}
     if not isinstance(data, dict) or not isinstance(data.get("accountlist", []), list):
-        return False
+        return None
     current = [
         r
         for r in data.get("accountlist", [])
         if isinstance(r, dict) and str(r.get("iscurrent")) == "1"
     ]
     if not current and data.get("userid") is not None:
-        current = [data]
-    return bool(expected_uid) and [str(r.get("userid")) for r in current] == [
-        str(expected_uid)
-    ]
+        return data
+    return current[0] if len(current) == 1 else None
+
+
+def verified_identity(payload, expected_uid):
+    account = current_account(payload)
+    return bool(expected_uid) and account is not None and str(account.get("userid")) == str(expected_uid)
 
 
 def api_storage_state(policy, *, timeout_sec):

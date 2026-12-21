@@ -5,12 +5,15 @@ import json
 from pathlib import Path
 from typing import Any, TypeAlias
 
+from apps.oa.approvals.sources.browser_session import SessionFailure
+
 
 @dataclass(frozen=True, slots=True)
 class DownloadError:
     code: str
     message: str
     diagnostics: tuple[dict, ...] = ()
+    session_failure: SessionFailure | None = None
 
     def to_record(self) -> dict:
         return {"code": self.code, "message": self.message}
