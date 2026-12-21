@@ -41,7 +41,7 @@ def collection_diagnostics(evidence: dict, failures: list[dict]) -> list[dict]:
             continue
         stage = 'invoice_original_preparation' if failure['stage'] == 'preparation' else failure['stage']
         safe = {key: failure[key] for key in (
-            'reason', 'elapsed_ms', 'http_status', 'exception_type', 'invoice_body_shape',
+            'reason', 'elapsed_ms', 'http_status', 'exception_type', 'invoice_body_shape', 'session_failure',
         ) if key in failure}
         diagnostics.extend({**safe, 'stage': stage, 'source': failure.get('source', 'invoice_original'),
                             'source_path': path} for path in paths)

@@ -201,7 +201,7 @@ class OriginalSources:
             try:
                 verified = self._verify(context, checked, timeout_sec=timeout_sec, initialize=True)
             except browser_session.RpaSessionError as error:
-                return Failed(DownloadError(error.code, error.code))
+                return Failed(DownloadError(error.code, error.code, session_failure=error.session_failure))
             if not verified:
                 return Failed(DownloadError('resource_ownership_untrusted', 'resource_ownership_untrusted'))
             return self._cloud(context, checked, dest=dest_dir / deterministic_filename(resource),
@@ -219,7 +219,9 @@ class OriginalSources:
                 context, checked, timeout_sec=timeout_sec, initialize=True
             )
         except browser_session.RpaSessionError as error:
-            return Failed(DownloadError(error.code, f"{error.code}: {error}"))
+            return Failed(DownloadError(
+                error.code, f"{error.code}: {error}", session_failure=error.session_failure,
+            ))
         if not initialized:
             return first
         if control.stop_requested():
@@ -360,7 +362,7 @@ class OriginalSources:
                 else "attachment_download_failed"
             )
         except browser_session.RpaSessionError as error:
-            code = error.code
+            return Failed(DownloadError(error.code, error.code, session_failure=error.session_failure))
         except ValueError as error:
             code = (
                 str(error)

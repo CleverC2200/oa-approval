@@ -15,8 +15,11 @@ from apps.oa.approvals.sources.travel_read_auth import ACCOUNT_PATH, verified_id
 
 class _DocumentContextRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
-        failure = detect_oa_download_fail_code(newurl) or rpa_session.RPA_SESSION_INVALID_CODE
-        raise rpa_session.RpaSessionError(failure, '原生文档接口发生重定向')
+        failure = detect_oa_download_fail_code(newurl)
+        raise rpa_session.RpaSessionError(
+            failure or rpa_session.RPA_SESSION_INVALID_CODE, '原生文档接口发生重定向',
+            session_failure=None if failure else rpa_session.SessionFailure.UNRECOGNIZED_REDIRECT,
+        )
 
 
 def accepts(resource: dict, url: str, *, base_url: str) -> bool:
@@ -57,7 +60,9 @@ def verify_account(*, base_url: str, cookie: str, timeout_sec: int, check_curren
                else bool(expected_user and isinstance(data, dict) and str(data.get("userid") or "") == expected_user))
     if not matches:
         raise rpa_session.RpaSessionError(
-            rpa_session.RPA_SESSION_INVALID_CODE, "RPA 文档读取账号与配置不一致"
+            rpa_session.RPA_SESSION_INVALID_CODE, "RPA 文档读取账号与配置不一致",
+            session_failure=(rpa_session.SessionFailure.ACCOUNT_MISMATCH if cookie
+                             else rpa_session.SessionFailure.MISSING_COOKIE),
         )
 
 

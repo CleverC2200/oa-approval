@@ -363,9 +363,17 @@ def _original_failure(error: DownloadError, started: float, *, resource: dict | 
     diagnostics = error.diagnostics or ({"stage": stage, "reason": error.code},)
     identity = {"file_ref": str(resource["id"])} if resource is not None else {}
     elapsed_ms = max(0, round((time.monotonic() - started) * 1000))
+    session = {"session_failure": error.session_failure.value} if error.session_failure else {}
     return replace(error, diagnostics=tuple({
-        "source": "invoice_original", "elapsed_ms": elapsed_ms, **item, **identity,
+        "source": "invoice_original", "elapsed_ms": elapsed_ms, **item, **identity, **session,
     } for item in diagnostics))
+
+
+def _original_session_verification_failure(
+    error: rpa_session.RpaSessionError, started: float, *, resource: dict | None = None,
+) -> DownloadError:
+    failure = DownloadError(error.code, "发票原件会话核验失败", session_failure=error.session_failure)
+    return _original_failure(failure, started, resource=resource, stage="invoice_original_verification")
 
 
 class _DownloadBatch:
@@ -426,8 +434,7 @@ class _DownloadBatch:
         try:
             self.original_context = self.sources.originals.snapshot(self.request_id)
         except rpa_session.RpaSessionError as error:
-            return (_original_failure(DownloadError(error.code, "发票原件会话核验失败"),
-                                     started, stage="invoice_original_verification"),)
+            return (_original_session_verification_failure(error, started),)
         except Exception:
             return (_original_failure(
                 DownloadError("resource_ownership_untrusted", "发票原件归属核验失败"),
@@ -441,8 +448,7 @@ class _DownloadBatch:
             try:
                 valid = self.sources.originals.verify(context, resource, timeout_sec=self.timeout_sec)
             except rpa_session.RpaSessionError as error:
-                return (_original_failure(DownloadError(error.code, "发票原件会话核验失败"),
-                    started, resource=resource, stage="invoice_original_verification"),)
+                return (_original_session_verification_failure(error, started, resource=resource),)
             except ValueError:
                 valid = False
             if not valid:
@@ -459,8 +465,7 @@ class _DownloadBatch:
             current = self.sources.originals.snapshot(self.request_id)
             valid = bool(self.original_context.sources) and current.sources == self.original_context.sources
         except rpa_session.RpaSessionError as error:
-            return (_original_failure(DownloadError(error.code, "发票原件会话核验失败"),
-                                     started, stage="invoice_original_verification"),)
+            return (_original_session_verification_failure(error, started),)
         except Exception:
             valid = False
         if runtime_control.stop_requested():

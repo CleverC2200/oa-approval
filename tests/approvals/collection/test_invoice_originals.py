@@ -4,6 +4,7 @@ from apps.oa.approvals.sources.travel_evidence import TravelEvidence
 
 from tests.approvals.source_fakes import POLICY
 
+from functools import partial
 from io import BytesIO
 from pathlib import Path
 
@@ -49,6 +50,7 @@ def original_transport(monkeypatch, tmp_path):
     page.insert_text((40, 40), 'Original invoice ' + NUMBER)
     state = SimpleNamespace(
         client=client, workflow=workflow, initialized=False, requests=[], actor='77', account_data=None,
+        account_redirect=None,
         main_file='202', still_denied=False, pdf=document.tobytes(), cloud_pdf=None,
         after_native_download=None, after_cloud_download=None, cloud_failure=None, cloud_headers={}, content_type='application/pdf',
         detail={'id': '9001', 'fid': '9001', 'number': NUMBER,
@@ -76,7 +78,7 @@ def original_transport(monkeypatch, tmp_path):
         def getcode(self):
             return 206 if state.cloud_failure == 'partially_reported' else 200
 
-    def open_request(request, **_kwargs):
+    def open_request(request, *, handlers=(), **_kwargs):
         path = urlsplit(request.full_url).path
         params = parse_qs(urlsplit(request.full_url).query)
         state.requests.append((path, params, request.get_header('Cookie')))
@@ -100,6 +102,9 @@ def original_transport(monkeypatch, tmp_path):
             response.headers.update(state.cloud_headers)
             return response
         elif path == '/api/hrm/login/getAccountList':
+            if state.account_redirect:
+                handler, = handlers
+                return handler.redirect_request(request, None, 302, '', {}, state.account_redirect)
             body = {'data': {'userid': state.actor} if state.account_data is None else state.account_data}
         elif path == '/api/doc/detail/basicInfo':
             assert params.get('docid') == ['303']
@@ -119,7 +124,8 @@ def original_transport(monkeypatch, tmp_path):
         return Response(json.dumps(body).encode(), request.full_url)
 
     monkeypatch.setattr(remote.safe_http, 'urlopen', open_request)
-    monkeypatch.setattr(original_source.urllib.request, 'build_opener', lambda *_a: SimpleNamespace(open=open_request))
+    monkeypatch.setattr(original_source.urllib.request, 'build_opener',
+                        lambda *handlers: SimpleNamespace(open=partial(open_request, handlers=handlers)))
     monkeypatch.setattr(remote.DownloadTransfer, 'browser', staticmethod(lambda *_a, **_kw: pytest.fail('classified denial must stop')))
     return state
 
@@ -325,6 +331,65 @@ def test_official_page_pdf_failure_cannot_prepare_an_invoice(page_original, tmp_
     assert routes.count('/invoiceApi/file/download') == cloud_reads
     assert '/api/doc/detail/basicInfo' not in routes
     assert '/weaver/weaver.file.FileDownload' not in routes
+
+
+@pytest.mark.parametrize('scenario,code,session_failure,stage,cloud_reads', [
+    ('empty_cookie', 'rpa_session_invalid', 'missing_cookie', 'verification', 0),
+    ('account_mismatch', 'rpa_session_invalid', 'account_mismatch', 'verification', 0),
+    ('unknown_redirect', 'rpa_session_invalid', 'unrecognized_redirect', 'verification', 0),
+    ('login_redirect', 'oa_session_expired', None, 'verification', 0),
+    ('denial_redirect', 'attachment_access_denied', None, 'verification', 0),
+    ('account_changed_after_download', 'rpa_session_invalid', 'account_mismatch', 'download', 1),
+])
+def test_invoice_original_session_failure_receipt(page_original, tmp_path, monkeypatch,
+                                                  scenario, code, session_failure, stage, cloud_reads):
+    state = page_original
+    if scenario == 'empty_cookie':
+        monkeypatch.setattr(remote.DownloadTransfer, '_rpa_cookie_header', lambda *_a, **_kw: '')
+    elif scenario == 'account_mismatch':
+        state.actor = 'private-account-id'
+    elif scenario == 'account_changed_after_download':
+        state.after_cloud_download = lambda: setattr(state, 'actor', 'private-account-id')
+    else:
+        redirect_path = {
+            'unknown_redirect': '/session-transition',
+            'login_redirect': '/login.jsp',
+            'denial_redirect': '/notice/noright.jsp',
+        }[scenario]
+        state.account_redirect = f'https://oa.example.test{redirect_path}?id=private-redirect-id'
+
+    state.client.pending_rows = lambda: [{
+        'request_id': '101', 'workflow_key': CONFIG['flow_key'],
+        'received_at': '2026-01-01 09:00:00', 'operator_id': 'tester',
+    }]
+    root = tmp_path / 'runtime'
+    app = Approval(root, api=state.client, configs=[CONFIG], source_policy=POLICY)
+    try:
+        pending = app.pending()
+        task_id = pending['tasks'][0]['id']
+        with pytest.raises(RuntimeError, match=f'^{code}$'):
+            app.collect(pending['run_id'], expected_task_id=task_id)
+
+        inspection = app.inspect(task_id)
+        assert inspection['task']['status'] == 'failed' and not inspection['task']['material_file']
+        assert not inspection['reviews'] and not inspection['submissions']
+        report = root / 'collection-errors' / pending['run_id'] / f'{task_id}.json'
+        receipt = report.read_text()
+        diagnostic, = json.loads(receipt)['diagnostics']
+        assert diagnostic == inspection['collection_failure']['diagnostics'][0]
+        assert diagnostic.pop('elapsed_ms') >= 0
+        assert diagnostic == {
+            'stage': f'invoice_original_{stage}', 'reason': code,
+            'source': 'invoice_original', 'source_path': 'invoice_evidence.invoices[0]',
+            **({'session_failure': session_failure} if session_failure else {}),
+        }
+        assert sum(route == '/invoiceApi/file/download' for route, _, _ in state.requests) == cloud_reads
+        if scenario == 'empty_cookie':
+            assert not any(route == '/api/hrm/login/getAccountList' for route, _, _ in state.requests)
+        for private_value in ('private-account-id', 'private-redirect-id', 'session=fixed', 'synthetic-token'):
+            assert private_value not in receipt
+    finally:
+        app.store.connection.close()
 
 
 def test_ordinary_attachment_cannot_claim_official_page_pdf_resource_id(page_original, tmp_path):

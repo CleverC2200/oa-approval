@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from enum import StrEnum
 import json
 import os
 from pathlib import Path
@@ -24,10 +25,17 @@ CDP_HELPER = Path(__file__).with_name("rpa_cdp_session.js")
 PAGE_PROBE_HELPER = Path(__file__).with_name("rpa_cdp_page_probe.js")
 
 
+class SessionFailure(StrEnum):
+    MISSING_COOKIE = "missing_cookie"
+    ACCOUNT_MISMATCH = "account_mismatch"
+    UNRECOGNIZED_REDIRECT = "unrecognized_redirect"
+
+
 class RpaSessionError(RuntimeError):
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, *, session_failure: SessionFailure | None = None) -> None:
         super().__init__(message)
         self.code = code
+        self.session_failure = session_failure
 
 
 def _validate_endpoint(endpoint: str) -> str:
