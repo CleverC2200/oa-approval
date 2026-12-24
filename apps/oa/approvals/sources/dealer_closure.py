@@ -1,14 +1,20 @@
 from __future__ import annotations
 
+from contextlib import closing
 from datetime import datetime
 from decimal import Decimal
 import html
+import http.client
+import ipaddress
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import subprocess
+import sys
 import time
+import urllib.parse
 import urllib.request
 from zoneinfo import ZoneInfo
 
@@ -129,29 +135,70 @@ def _worker(mode, payload, config):
     return data
 
 
-def _dms(customer, tag, config):
-    body = {'interfaceTag': tag, 'reqJson': json.dumps({'customerCode': customer}),
-            'reqTime': int(datetime.now().timestamp() * 1000)}
-    request = urllib.request.Request(config['dms_origin'].rstrip('/') + '/api/v1/json/shareApi',
-        data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'}, method='POST')
+def _read_dms_response(response):
+    if response.status != 200:
+        raise ValueError()
+    result = json.load(response)
+    if not isinstance(result, dict) or result.get('success') is not True:
+        raise ValueError()
+    return result
+
+
+def _bound_dms_request(request, egress):
+    target = urllib.parse.urlsplit(request.full_url)
+    if (sys.platform != 'darwin' or not isinstance(egress, dict) or target.scheme != 'http'
+            or target.username is not None or target.query or target.fragment or not target.hostname
+            or not isinstance(egress.get('interface'), str) or not egress['interface']
+            or not isinstance(egress.get('source_network'), str)):
+        raise RuntimeError('dealer_closure_dms_egress_invalid')
+    host = str(ipaddress.IPv4Address(target.hostname))
+    network = ipaddress.IPv4Network(egress['source_network'])
+    if not network.prefixlen:
+        raise RuntimeError('dealer_closure_dms_egress_invalid')
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.settimeout(30)
+        try:
+            index = socket.if_nametoindex(egress['interface'])
+            sock.setsockopt(socket.IPPROTO_IP, getattr(socket, 'IP_BOUND_IF', 25), index)
+        except OSError:
+            raise RuntimeError('dealer_closure_dms_interface_unavailable') from None
+        sock.connect((host, target.port or 80))
+        if ipaddress.IPv4Address(sock.getsockname()[0]) not in network:
+            raise RuntimeError('dealer_closure_dms_network_mismatch')
+        with closing(http.client.HTTPConnection(host, target.port, timeout=30)) as connection:
+            connection.sock = sock
+            connection.request('POST', target.path, request.data, request.headers)
+            with connection.getresponse() as response:
+                return _read_dms_response(response)
+
+
+def _dms_request(request, config):
+    if 'dms_egress' in config:
+        return _bound_dms_request(request, config['dms_egress'])
 
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             return None
 
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    with opener.open(request, timeout=30) as response:
+        return _read_dms_response(response)
+
+
+def _dms(customer, tag, config):
+    body = {'interfaceTag': tag, 'reqJson': json.dumps({'customerCode': customer}),
+            'reqTime': int(datetime.now().timestamp() * 1000)}
+    request = urllib.request.Request(config['dms_origin'].rstrip('/') + '/api/v1/json/shareApi',
+        data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'}, method='POST')
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-        with opener.open(request, timeout=30) as response:
-            result = json.load(response)
-            if response.status != 200 or result.get('success') is not True:
-                raise ValueError()
+        result = _dms_request(request, config)
         records = result.get('result')
         if records is not None:
             records = records if isinstance(records, list) else [records]
             if any(not isinstance(r, dict) or str(r.get('customerCode')) != customer for r in records):
                 raise ValueError()
         return {'request': body, 'response': result}
-    except (OSError, ValueError):
+    except (OSError, ValueError, http.client.HTTPException):
         raise RuntimeError('dealer_closure_dms_read_failed') from None
 
 
