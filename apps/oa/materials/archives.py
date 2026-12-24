@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 import threading
 from time import monotonic
 from typing import Any, Dict, List, Tuple
+import unicodedata
 import zipfile
 from uuid import uuid4
 
@@ -24,6 +25,7 @@ from apps.oa.runtime import files as material_store
 EXTRACT_DIR_NAME = "extracted"
 ZIP_EXTS = {".zip"}
 RAR_EXTS = {".rar"}
+ARCHIVE_EXTS = ZIP_EXTS | RAR_EXTS | {".7z"}
 ARCHIVE_MAX_FILES = int(os.environ.get("OA_ATTACHMENT_ARCHIVE_MAX_FILES", "256"))
 ARCHIVE_MAX_FILE_BYTES = int(
     os.environ.get("OA_ATTACHMENT_ARCHIVE_MAX_FILE_BYTES", str(50 * 1024 * 1024))
@@ -40,7 +42,7 @@ ARCHIVE_EXTRACT_TIMEOUT_SEC = int(
 
 
 @dataclass(slots=True)
-class _RarVolumeBudget:
+class _ArchiveBudget:
     remaining_bytes: int
     deadline: float
 
@@ -58,7 +60,7 @@ class _RarVolumeBudget:
 @dataclass(frozen=True, slots=True)
 class _ArchiveDeadlineReader:
     source: zipfile.ZipExtFile
-    budget: _RarVolumeBudget
+    budget: _ArchiveBudget
 
     def read(self, size: int) -> bytes:
         self.budget.check_deadline()
@@ -88,7 +90,7 @@ def _safe_archive_target(root: Path, member_name: str) -> Path | None:
 
 
 def extract_zip_safely(
-    path: Path, *, dest_dir: Path, resource: Dict[str, Any], budget: _RarVolumeBudget | None = None,
+    path: Path, *, dest_dir: Path, resource: Dict[str, Any], budget: _ArchiveBudget | None = None,
 ) -> Tuple[List[Dict[str, Any]], str]:
     key = safe_filename(resource_key(resource), "archive")
     extract_root = dest_dir / EXTRACT_DIR_NAME / key
@@ -184,7 +186,7 @@ def _kill_archive_process(process) -> None:
 
 
 @contextmanager
-def _rar_output(command, deadline):
+def _archive_output(command, deadline):
     remaining = deadline - monotonic()
     if remaining <= 0:
         raise rar_volumes.VolumeError('rar_archive_timeout')
@@ -213,8 +215,8 @@ def _rar_output(command, deadline):
             raise rar_volumes.VolumeError('rar_archive_timeout')
 
 
-def _rar_listing(command, deadline):
-    with _rar_output(command, deadline) as stream:
+def _archive_listing(command, deadline):
+    with _archive_output(command, deadline) as stream:
         raw = stream.read(4 * 1024 * 1024 + 1)
         if len(raw) > 4 * 1024 * 1024:
             raise rar_volumes.VolumeError('rar_listing_limit')
@@ -224,7 +226,7 @@ def _rar_listing(command, deadline):
         raise rar_volumes.VolumeError('rar_listing_invalid') from None
 
 
-def _rar_metadata(block):
+def _archive_metadata(block):
     fields = {}
     for line in block.splitlines():
         key, separator, value = line.partition(" = ")
@@ -234,10 +236,27 @@ def _rar_metadata(block):
     return fields
 
 
-def _sevenzip_members(output, *, require_checksum=False):
+def _sevenzip_folder(fields):
+    attributes = fields.get("Attributes", "").split()
+    if not attributes or fields.get("Encrypted") != "-":
+        raise rar_volumes.VolumeError('sevenzip_member_invalid')
+    directory = "D" in attributes[0]
+    if directory and fields.get('Size') != '0':
+        raise rar_volumes.VolumeError('sevenzip_member_invalid')
+    if ("L" in attributes[0] or len(attributes) > 1 and
+            not attributes[-1].startswith("d" if directory else "-")):
+        raise rar_volumes.VolumeError('sevenzip_member_invalid')
+    if not directory and fields.get('Size') != '0' and not re.fullmatch('[0-9A-Fa-f]{8}', fields.get('CRC', '')):
+        raise rar_volumes.VolumeError('sevenzip_checksum_missing')
+    return "+" if directory else "-"
+
+
+def _sevenzip_members(output, *, require_checksum=False, native=False):
     members = []
     for block in re.split(r"\n\n+", output.strip("\r\n")) if output.strip() else []:
-        fields = _rar_metadata(block)
+        fields = _archive_metadata(block)
+        if native:
+            fields["Folder"] = _sevenzip_folder(fields)
         if (not fields.get("Path") or fields.get("Folder") not in {"+", "-"}
                 or not fields.get("Size", "").isdigit()
                 or any(fields.get(key) for key in ("Symbolic Link", "Hard Link", "Copy Link"))
@@ -255,8 +274,8 @@ def _sevenzip_members(output, *, require_checksum=False):
 
 def _rar_list_members(tool, path, deadline):
     if Path(tool).name.startswith("7z"):
-        return _sevenzip_members(_rar_listing([tool, "l", "-slt", "-ba", str(path)], deadline))
-    output = _rar_listing([tool, "-tvf", str(path), "--numeric-owner"], deadline)
+        return _sevenzip_members(_archive_listing([tool, "l", "-slt", "-ba", str(path)], deadline))
+    output = _archive_listing([tool, "-tvf", str(path), "--numeric-owner"], deadline)
     members = []
     for line in output.splitlines():
         fields = line.split(maxsplit=8)
@@ -267,15 +286,17 @@ def _rar_list_members(tool, path, deadline):
     return members
 
 
-def _rar_extract(tool, path, extract_root, members, resource, *, deadline=None):
+def _extract_members(tool, path, extract_root, members, resource, *, deadline=None):
     for member in members:
         if member['is_dir']:
             continue
         target = _safe_archive_target(extract_root, member['name'])
         command = ([tool, 'x', '-so', '-spd', '-p-', '-bd', '-i!' + member['name'], '--', str(path)]
                    if Path(tool).name.startswith('7z') else [tool, '-xOf', str(path), member['name']])
+        if path.suffix.lower() == '.7z':
+            command[2:2] = ['-t7z', '-ssc']
         try:
-            with _rar_output(command, deadline if deadline is not None else monotonic() + ARCHIVE_EXTRACT_TIMEOUT_SEC) as source:
+            with _archive_output(command, deadline if deadline is not None else monotonic() + ARCHIVE_EXTRACT_TIMEOUT_SEC) as source:
                 material_store.copy_stream(target, source, expected_bytes=member['size'], source={
                     'resource_id': resource.get('id') or resource.get('resource_id'), 'kind': 'archive_member',
                 })
@@ -287,7 +308,7 @@ def _rar_extract(tool, path, extract_root, members, resource, *, deadline=None):
             raise rar_volumes.VolumeError('rar_archive_extract_failed') from None
 
 
-def _rar_member_limit(members, root, *, max_file, max_total, budget=None):
+def _member_limit(members, root, *, max_file, max_total, budget=None):
     if sum(not member["is_dir"] for member in members) > ARCHIVE_MAX_FILES:
         return 'archive_file_limit'
     if len(members) > 2 * ARCHIVE_MAX_FILES:
@@ -313,7 +334,7 @@ def _rar_member_limit(members, root, *, max_file, max_total, budget=None):
     return ''
 
 
-def _rar_children(root, members, resource):
+def _archive_children(root, members, resource):
     extracted = []
     for index, member in enumerate((member for member in members if not member['is_dir']), 1):
         name = member['name']
@@ -326,7 +347,7 @@ def _rar_children(root, members, resource):
 
 
 def extract_rar_safely(
-    path: Path, *, dest_dir: Path, resource: Dict[str, Any], budget: _RarVolumeBudget | None = None,
+    path: Path, *, dest_dir: Path, resource: Dict[str, Any], budget: _ArchiveBudget | None = None,
 ) -> Tuple[List[Dict[str, Any]], str]:
     tool = _rar_tool()
     if not tool:
@@ -342,21 +363,54 @@ def extract_rar_safely(
     try:
         deadline = budget.deadline if budget is not None else monotonic() + ARCHIVE_EXTRACT_TIMEOUT_SEC
         members = _rar_list_members(tool, path, deadline)
-        if failure := _rar_member_limit(members, extract_root, max_file=ARCHIVE_MAX_FILE_BYTES,
+        if failure := _member_limit(members, extract_root, max_file=ARCHIVE_MAX_FILE_BYTES,
                                         max_total=ARCHIVE_MAX_TOTAL_BYTES, budget=budget):
             return [], f"{failure}: {resource_name(resource) or path.name}"
-        _rar_extract(tool, path, extract_root, members, resource,
+        _extract_members(tool, path, extract_root, members, resource,
                      deadline=deadline if budget is not None else None)
-        return _rar_children(extract_root, members, resource), ""
+        return _archive_children(extract_root, members, resource), ""
     except (OSError, ValueError) as error:
         if budget is not None and isinstance(error, rar_volumes.VolumeError):
             return [], str(error)
         return [], f"{resource_name(resource) or path.name}: rar 解包失败: {error}"
 
 
+def _extract_sevenzip(path, dest_dir, resource, budget):
+    tool = shutil.which('7zz')
+    if not tool:
+        return [], 'sevenzip_tool_unavailable'
+    root = dest_dir / EXTRACT_DIR_NAME / uuid4().hex
+    deadline = budget.deadline if budget else monotonic() + ARCHIVE_EXTRACT_TIMEOUT_SEC
+    try:
+        listing = _archive_listing([tool, 'l', '-slt', '-ba', '-sccUTF-8', '-t7z', '-p-', '--', str(path)], deadline)
+        members = _sevenzip_members(listing, native=True)
+        if not any(not m['is_dir'] and not _is_archive_metadata(m['name']) for m in members):
+            return [], 'sevenzip_empty'
+        keys = set()
+        for member in members:
+            name = member['name']
+            key = unicodedata.normalize('NFC', name).casefold()
+            if ':' in name or key in keys or any(part in {'', '.', '..'} for part in name.split('/')):
+                return [], 'sevenzip_path_invalid'
+            keys.add(key)
+        if failure := _member_limit(members, root, max_file=ARCHIVE_MAX_FILE_BYTES,
+                                    max_total=ARCHIVE_MAX_TOTAL_BYTES, budget=budget):
+            return [], failure.replace('rar_', 'sevenzip_', 1)
+        _extract_members(tool, path, root, members, resource, deadline=deadline)
+        return _archive_children(root, members, resource), ''
+    except rar_volumes.VolumeError as error:
+        shutil.rmtree(root, ignore_errors=True)
+        return [], str(error).replace('rar_', 'sevenzip_', 1)
+    except (OSError, ValueError):
+        shutil.rmtree(root, ignore_errors=True)
+        return [], 'sevenzip_extract_failed'
+
+
 def _extract_archive(
-    path: Path, *, dest_dir: Path, resource: Dict[str, Any], budget: _RarVolumeBudget | None = None,
+    path: Path, *, dest_dir: Path, resource: Dict[str, Any], budget: _ArchiveBudget | None = None,
 ) -> Tuple[List[Dict[str, Any]], str]:
+    if path.suffix.lower() == '.7z':
+        return _extract_sevenzip(path, dest_dir, resource, budget)
     return (
         extract_zip_safely(path, dest_dir=dest_dir, resource=resource, budget=budget)
         if path.suffix.lower() in ZIP_EXTS
@@ -370,7 +424,7 @@ def _flatten_archive_children(
     *,
     root_resource_id: str,
     depth: int,
-    budget: _RarVolumeBudget | None = None,
+    budget: _ArchiveBudget | None = None,
 ) -> Tuple[List[Dict[str, Any]], str]:
     flattened: List[Dict[str, Any]] = []
     for child in children:
@@ -385,7 +439,7 @@ def _flatten_archive_children(
                     return [], 'rar_volume_nested_unsupported'
             except rar_volumes.VolumeError as error:
                 return [], str(error)
-        if path.suffix.lower() not in ZIP_EXTS | RAR_EXTS:
+        if path.suffix.lower() not in ARCHIVE_EXTS:
             leaf = dict(child)
             leaf["parent_resource_id"] = root_resource_id
             flattened.append(leaf)
@@ -434,21 +488,25 @@ def _attach_archive_children(
 ) -> Tuple[Dict[str, Any] | None, str]:
     path = Path(str(item.get("path") or ""))
     suffix = path.suffix.lower()
-    if suffix not in ZIP_EXTS | RAR_EXTS:
+    if suffix not in ARCHIVE_EXTS:
         return item, ""
     if item.get("archive_status") == "extracted" and isinstance(item.get("extracted_files"), list):
         dest_dir = dest_dir / "expanded" / uuid4().hex
-    extracted, err = _extract_archive(path, dest_dir=dest_dir, resource=resource)
+    budget = (_ArchiveBudget(ARCHIVE_MAX_TOTAL_BYTES, monotonic() + ARCHIVE_EXTRACT_TIMEOUT_SEC)
+              if suffix == '.7z' else None)
+    extracted, err = _extract_archive(path, dest_dir=dest_dir, resource=resource, budget=budget)
     if err:
         return None, err
-    extracted, err = _flatten_archive_children(
-        dest_dir,
-        extracted,
-        root_resource_id=str(resource.get("id") or resource.get("resource_id") or resource_key(resource)),
-        depth=1,
-    )
+    try:
+        extracted, err = _flatten_archive_children(
+            dest_dir, extracted,
+            root_resource_id=str(resource.get("id") or resource.get("resource_id") or resource_key(resource)),
+            depth=1, budget=budget,
+        )
+    except rar_volumes.VolumeError as error:
+        err = str(error)
     if err:
-        return None, err
+        return None, err.replace('rar_', 'sevenzip_', 1) if suffix == '.7z' and err.startswith('rar_archive_') else err
     item["archive_status"] = "extracted"
     item["archive_extracted_count"] = len(extracted)
     item["extracted_files"] = extracted
@@ -477,12 +535,12 @@ class ArchiveFailure:
 
 
 def _verified_rar_members(tool, path, *, volumes, physical_size, deadline):
-    listing = _rar_listing([tool, 'l', '-slt', '-sccUTF-8', '-tRar5', '-p-', '--', str(path)], deadline)
+    listing = _archive_listing([tool, 'l', '-slt', '-sccUTF-8', '-tRar5', '-p-', '--', str(path)], deadline)
     _, detail_separator, details = listing.partition('\n--\n')
     header, member_separator, contents = details.partition('\n----------\n')
     if not detail_separator or not member_separator:
         raise rar_volumes.VolumeError('rar_listing_invalid')
-    fields = _rar_metadata(header.strip('\r\n'))
+    fields = _archive_metadata(header.strip('\r\n'))
     if (fields.get('Type') != 'Rar5' or fields.get('Multivolume') != '+' or fields.get('Volume Index') != '0'
             or fields.get('Volumes') != str(volumes) or fields.get('Total Physical Size') != str(physical_size)):
         raise rar_volumes.VolumeError('rar_volume_group_mismatch')
@@ -550,7 +608,7 @@ def _extract_volume_group(tool, group_root, entries, *, physical_size):
                 raise rar_volumes.VolumeError('rar_volume_source_changed')
         start = Path(directory) / f'evidence.part{1:0{width}d}.rar'
         deadline = monotonic() + ARCHIVE_EXTRACT_TIMEOUT_SEC
-        budget = _RarVolumeBudget(RAR_VOLUME_MAX_TOTAL_BYTES, deadline)
+        budget = _ArchiveBudget(RAR_VOLUME_MAX_TOTAL_BYTES, deadline)
         try:
             members = _verified_rar_members(tool, start, volumes=len(entries),
                                             physical_size=physical_size, deadline=deadline)
@@ -558,7 +616,7 @@ def _extract_volume_group(tool, group_root, entries, *, physical_size):
             if str(error) == 'rar_backend_failed':
                 raise rar_volumes.VolumeError('rar_volume_listing_failed') from None
             raise
-        if failure := _rar_member_limit(members, extract_root, max_file=RAR_VOLUME_MAX_FILE_BYTES,
+        if failure := _member_limit(members, extract_root, max_file=RAR_VOLUME_MAX_FILE_BYTES,
                                         max_total=RAR_VOLUME_MAX_TOTAL_BYTES, budget=budget):
             raise rar_volumes.VolumeError(failure)
         if sum(not member['is_dir'] for member in members) != 1 or any(len(volume.file_sizes) != 1 for _, volume in entries):
@@ -566,7 +624,7 @@ def _extract_volume_group(tool, group_root, entries, *, physical_size):
         if any(not volume.file_sizes[0] for _, volume in entries):
             raise rar_volumes.VolumeError('rar_volume_group_unverified')
         try:
-            with _rar_output([tool, 't', '-tRar5', '-p-', '-bd', '-bso0', '-bse0', '-bsp0',
+            with _archive_output([tool, 't', '-tRar5', '-p-', '-bd', '-bso0', '-bse0', '-bsp0',
                               '--', str(start)], deadline) as output:
                 if output.read(1):
                     raise rar_volumes.VolumeError('rar_volume_integrity_output_invalid')
@@ -575,13 +633,13 @@ def _extract_volume_group(tool, group_root, entries, *, physical_size):
                 raise rar_volumes.VolumeError('rar_volume_integrity_failed') from None
             raise
         try:
-            _rar_extract(tool, start, extract_root, members, first.resource, deadline=deadline)
+            _extract_members(tool, start, extract_root, members, first.resource, deadline=deadline)
         except rar_volumes.VolumeError as error:
             if str(error) == 'rar_backend_failed':
                 raise rar_volumes.VolumeError('rar_archive_extract_failed') from None
             raise
     children, error = _flatten_archive_children(
-        group_root, _rar_children(extract_root, members, first.resource),
+        group_root, _archive_children(extract_root, members, first.resource),
         root_resource_id=first.item['resource_id'], depth=1, budget=budget,
     )
     if error:
@@ -621,6 +679,9 @@ def expand_attachment_archives(attachments: list[ArchiveAttachment]) -> list[Arc
             continue
         _, error = _attach_archive_children(entry.output, entry.resource, entry.item)
         if error:
+            if re.fullmatch(r'sevenzip_[a-z_]+', error):
+                failures.append(ArchiveFailure(entry.item['resource_id'], error, error))
+                continue
             reason = 'archive_file_limit' if error.startswith('archive_file_limit: ') else 'archive_expansion_failed'
             failures.append(ArchiveFailure(entry.item['resource_id'], reason, error, include_resource_ref=False))
     for group in groups.values():
