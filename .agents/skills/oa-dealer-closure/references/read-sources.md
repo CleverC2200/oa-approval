@@ -77,6 +77,8 @@ WHERE company_code=%s AND cust_code=%s;
 
 ## DMS
 
+macOS 上，正式 DMS 的 HTTP IPv4 地址与虚拟网络路由冲突时，可在私有 `dealer-closure.json` 增加 `dms_egress` 对象。将 `interface` 设为已核对的公司网络接口名，`source_network` 设为该接口所在的公司 IPv4 网段（CIDR）。仅关户、调账及临时退款共用的 DMS `shareApi` 请求绑定该接口。连接后先核对实际源地址，再发送查询。绑定失败、网络不匹配或协议不适用时停止该查询，不回落到默认路由。删除整个 `dms_egress` 字段可恢复原网络行为。签署件文件服务和独立数据库连接沿用各自入口。
+
 首次使用或接口变化时读[正式接口文档](https://klvcodtump.feishu.cn/docx/Jbl9dGZdQoJNV7xjJZXckVejnPg)，按其正式地址调用：
 
 ```text
