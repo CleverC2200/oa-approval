@@ -4,6 +4,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
+from apps.oa.approvals import forms
 from apps.oa.approvals.collection import case
 from apps.oa.approvals.sources import invoices, travel_hotel, travel_invoices
 from apps.oa.approvals.sources.travel_evidence import CandidateObservation, TravelEvidence
@@ -26,7 +27,92 @@ def order():
                          'fptt': '示例公司', 'nsrsbh': 'SYNTHETIC-TAX'}]}}
 
 
-@pytest.mark.parametrize('mode', ['online', 'mixed', 'incomplete_manual_scope', 'missing_attachment_lists',
+def payment_row(payment, detail='detail-air', kind='国内机票'):
+    return [
+        {'fieldName': 'slvid', 'fieldValue': detail},
+        {'fieldName': 'fylx', 'fieldShowName': '费用类型', 'fieldShowValue': kind},
+        {'fieldName': 'zffs', 'fieldShowName': '支付方式', 'fieldShowValue': payment},
+    ]
+
+
+def online_evidence(rows, expenses):
+    workflow, _ = InvoiceApi(rows=rows).request_context('12')
+    observation = CandidateObservation(
+        text='SYNTHETIC-TRAVEL 线上订单无需发票 公司月结', scan_status='empty',
+        expense_rows=tuple(expenses), native_inventory_verified=True,
+    )
+    return TravelEvidence.assemble(
+        [observation], fields=forms.extract_fields(workflow),
+        request_id='12', flow_mark='SYNTHETIC-TRAVEL', expected_resource_count=0,
+    )
+
+
+@pytest.mark.parametrize('payments, exempt', [
+    (['公司月结', '个人垫付'], [0]),
+    (['个人垫付', '公司月结'], [1]),
+    (['公司月结', '公司月结'], [0, 1]),
+    (['公司月结', ''], [0]),
+    (['混合支付'], []),
+    (['个人垫付'], []),
+])
+def test_online_payment_scope_follows_oa_lines_sharing_one_order(payments, exempt):
+    evidence = online_evidence([payment_row(p) for p in payments], [
+        expense(cpbh='AIR', ddlx='AIR-ORDER', dbid='detail-air'),
+    ])
+    paths = [f'detail[0].row[{index}]' for index in exempt]
+    assert evidence.invoice_exempt_details == frozenset(paths)
+    assert evidence.all_expenses_invoice_exempt is (len(exempt) == len(payments))
+    facts = [json.loads(item['value']) for item in evidence.facts if item['name'] == '胜意线上免票订单']
+    assert [fact['OA明细位置'] for fact in facts] == ([paths] if paths else [])
+    if paths:
+        assert facts[0]['支付方式'] == '公司月结'
+        assert facts[0]['订单类型'] == '国内机票'
+
+
+def test_multiple_monthly_rows_cannot_cover_an_unmatched_expense_by_count():
+    evidence = online_evidence([payment_row('公司月结'), payment_row('公司月结')], [
+        expense(cpbh='AIR', dbid='detail-air'),
+        expense(cpbh='OTHER', id='expense-b', dbid='unmatched', sjly='3'),
+    ])
+    assert len(evidence.invoice_exempt_details) == 2
+    assert not evidence.all_expenses_invoice_exempt
+
+
+@pytest.mark.parametrize('fault', ['offline', 'no_source', 'no_order', 'other_detail', 'duplicate_binding',
+                                   'duplicate_payment', 'duplicate_link', 'missing_payment', 'conflicting_value'])
+def test_monthly_payment_requires_a_confirmed_online_order_and_unambiguous_oa_line(fault):
+    row = payment_row('公司月结')
+    expenses = [expense(cpbh='AIR', dbid='detail-air')]
+    if fault == 'duplicate_binding':
+        expenses.append(expense(cpbh='AIR', id='expense-b', dbid='detail-air'))
+    elif fault == 'duplicate_payment':
+        row.append(payment_row('个人垫付')[-1])
+    elif fault == 'duplicate_link':
+        row.append(payment_row('', detail='other')[0])
+    elif fault == 'missing_payment':
+        row.pop()
+    elif fault == 'conflicting_value':
+        row[-1]['fieldValue'] = '个人垫付'
+    else:
+        expenses[0].update({'offline': {'sjly': '3'}, 'no_source': {'sjly': ''},
+                            'no_order': {'ywdh': ''}, 'other_detail': {'dbid': 'other'}}[fault])
+    evidence = online_evidence([row], expenses)
+    assert not evidence.invoice_exempt_details
+    assert not evidence.all_expenses_invoice_exempt
+    assert not any(item['name'] == '胜意线上免票订单' for item in evidence.facts)
+
+
+def test_monthly_payment_has_no_product_allowlist_and_existing_exemptions_do_not_require_it():
+    evidence = online_evidence([
+        payment_row('个人垫付', 'rail', '火车票'), payment_row('', 'hotel', '酒店'),
+        payment_row('公司月结', 'other', '其他出行'),
+    ], [expense(id=kind, cpbh=product, dbid=kind, ywdh=kind)
+        for kind, product in [('rail', '0600'), ('hotel', '0300'), ('other', 'OTHER')]])
+    assert evidence.all_expenses_invoice_exempt
+    assert len(evidence.invoice_exempt_details) == 3
+
+
+@pytest.mark.parametrize('mode', ['online', 'mixed', 'monthly', 'split', 'incomplete_manual_scope', 'missing_attachment_lists',
                                   'stale_attachment_list'])
 def test_normal_collection_uses_order_data_and_retains_invoice_requirements_for_offline_rows(
     browser_transport, tmp_path, mode,
@@ -45,6 +131,11 @@ def test_normal_collection_uses_order_data_and_retains_invoice_requirements_for_
     if mode == 'mixed':
         expenses.append(expense(id='expense-c', dbid='detail-c', sjly='3'))
         rows.append([{'fieldName': 'slvid', 'fieldValue': 'detail-c'}, linked_field('103')])
+    if mode in {'monthly', 'split'}:
+        expenses.append(expense(cpbh='AIR', ddlx='AIR-ORDER', id='expense-air', dbid='detail-air', ywdh='AIR-A'))
+        rows.append([*payment_row('公司月结'), linked_field('104', 'invalid-reference')])
+        if mode == 'split':
+            rows.append([*payment_row('个人垫付'), linked_field('105')])
     api = InvoiceApi(config=config, rows=rows)
     workflow, _ = api.request_context('12')
     workflow['requestId'] = '12'
@@ -81,7 +172,7 @@ def test_normal_collection_uses_order_data_and_retains_invoice_requirements_for_
                   attachment_timeout_sec=1, attachment_root=tmp_path/'attachments',
                   invoice_title_reader=lambda: pytest.fail('pure online expenses do not need the buyer title source'))
 
-    if mode == 'mixed':
+    if mode in {'mixed', 'split'}:
         with pytest.raises(case.CollectionFailure, match='invoice_buyer_read_failed'):
             case.collect_case('12', **kwargs)
         assert invoice_reads == [invoices.TOKEN_PATH]
@@ -98,6 +189,8 @@ def test_normal_collection_uses_order_data_and_retains_invoice_requirements_for_
         assert 'invoice_title_reference' not in material
         facts = {item['subject_ref']: json.loads(item['value']) for item in material['authority_facts']
                  if item['name'] == '胜意线上免票订单'}
+        if mode == 'monthly':
+            assert facts['travel_expense:expense-air']['OA明细位置'] == ['detail[0].row[3]']
         assert facts['travel_expense:expense-a']['OA明细位置'] == ['detail[0].row[0]']
         assert facts['travel_expense:expense-a']['行程开始时间'] == '2026-11-06 10:00:00'
         assert facts['travel_expense:expense-b']['订单类型'] == '酒店'
