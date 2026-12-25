@@ -110,7 +110,9 @@ def collect(api, workflow, resources, *, origins):
     details = [_fields(row) for table in workflow['workflowDetailTableInfos']
                for row in table['workflowRequestTableRecords']]
     refund = context['workflow_id'] == '195056'
-    company = str(main.get('gsdm') or (main.get('bxgsdm') if refund else '') or '').strip() or None
+    company = str(main.get('gsdm') or '').strip() or None
+    if refund and not company:
+        company = str(main.get('bxgsdm') or '').strip() or None
     if company and not re.fullmatch(r'[A-Z0-9]{4}', company):
         raise ValueError('dealer_finance_company_invalid')
     items = []
