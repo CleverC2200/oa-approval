@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 import json
+import re
 from pathlib import Path
 
 from apps.oa.approvals.review import validate_frozen, verify_saved_delivery
@@ -68,12 +69,37 @@ def exclusion(store, task, workflow, received, authorized):
     return None
 
 
+_CALENDAR_DAY = r'(?:[1-9]|[12][0-9]|3[01])'
+_CALENDAR_WEEK = rf'{_CALENDAR_DAY}\n(?:[一-龥]{{2,4}}\t{_CALENDAR_DAY}\n){{6}}[一-龥]{{2,4}}(?=\n|$)'
+_CALENDAR = re.compile(rf'(?m)^日\t一\t二\t三\t四\t五\t六(?:\n{_CALENDAR_WEEK}){{1,6}}')
+_CALENDAR_LABEL = re.compile(r'(?m)^(?:今天|明天|后天|初[一二三四五六七八九十]|[十廿][一二三四五六七八九]|二十|三十)(?=\t|$)')
+
+
+def stable_travel_fact(fact):
+    if fact.get('source') != 'travel_platform':
+        return
+    if fact.get('name') == '商旅页面内容':
+        fact['value'] = _CALENDAR.sub(lambda grid: _CALENDAR_LABEL.sub('日历标签', grid[0]), fact['value'])
+    if fact.get('name') == '商旅住宿订单详情' and fact.get('table') == 'travel_order':
+        from apps.oa.approvals.sources import travel_hotel
+
+        for key in ('value', 'raw_value'):
+            if key in fact:
+                fact[key] = travel_hotel.stable_detail(json.loads(fact[key]))
+
+
 def comparison(material, frozen):
     reference = material.get('invoice_title_reference', {})
     for key in ('completed_at', 'observed_at'):
         reference.pop(key, None)
     for fact in material.get('authority_facts', []):
         fact.pop('observed_at', None)
+        if material.get('workflow_key') == 'travel_expense':
+            stable_travel_fact(fact)
+    if material.get('workflow_key') == 'travel_expense':
+        for diagnostic in material.get('attachment_scan', {}).get('diagnostics', []):
+            if diagnostic.get('stage') == 'hotel_detail':
+                diagnostic.pop('elapsed_ms', None)
 
     def contents(value):
         if isinstance(value, list):
