@@ -101,6 +101,17 @@ def incomplete_reads(evidence):
     return diagnostics
 
 
+def _refund_balances_by_company(customer, connection):
+    rows = dealer_closure._worker('refund_balances', {'customer_code': customer}, connection)['rows']
+    companies = {}
+    for row in rows:
+        company = str(row.get('company_code') or '').strip()
+        if _customer(row.get('cust_code')) != customer or not re.fullmatch(r'[A-Z0-9]{4}', company):
+            raise ValueError('refund_balance_identity_invalid')
+        companies.setdefault(company, []).append(row)
+    return companies
+
+
 def collect(api, workflow, resources, *, origins):
     context = dealer_finance_delivery.snapshot(api, workflow, resources, origins=origins)
     configuration = _settings()
@@ -110,7 +121,9 @@ def collect(api, workflow, resources, *, origins):
     details = [_fields(row) for table in workflow['workflowDetailTableInfos']
                for row in table['workflowRequestTableRecords']]
     refund = context['workflow_id'] == '195056'
-    company = str(main.get('gsdm') or (main.get('bxgsdm') if refund else '') or '').strip() or None
+    company = str(main.get('gsdm') or '').strip() or None
+    if refund and not company:
+        company = str(main.get('bxgsdm') or '').strip() or None
     if company and not re.fullmatch(r'[A-Z0-9]{4}', company):
         raise ValueError('dealer_finance_company_invalid')
     items = []
@@ -161,9 +174,15 @@ def collect(api, workflow, resources, *, origins):
                 raise ValueError('dealer_finance_company_invalid')
             scope = configured_scope or scope
         evidence[customer]['company'] = scope
-        evidence[customer]['bi'] = (_read('cust_balance', lambda: dealer_closure._worker('doris', {
-            'company_code': scope, 'customer_code': customer,
-        }, connection)['rows']) if scope else {'status': 'company_pending'})
+        if scope:
+            evidence[customer]['bi'] = _read('cust_balance', lambda: dealer_closure._worker('doris', {
+                'company_code': scope, 'customer_code': customer,
+            }, connection)['rows'])
+        elif refund:
+            evidence[customer]['bi_by_company'] = _read(
+                'cust_balance', lambda: _refund_balances_by_company(customer, connection))
+        else:
+            evidence[customer]['bi'] = {'status': 'company_pending'}
     history = []
     if str(context['actual_node']['currentnodetype']) == '3':
         history = official_sql._query_rows('dealer_finance_history', {

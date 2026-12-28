@@ -22,9 +22,21 @@ def connect_read_source(path):
 
 
 def doris(payload):
+    return _balance_rows(payload,
+        'SELECT * FROM hive.dw.dwd_fin_cust_balance WHERE company_code=%s AND cust_code=%s',
+        [payload['company_code'], payload['customer_code']])
+
+
+def refund_balances(payload):
+    return _balance_rows(payload, """
+        SELECT company_code, cust_code, month_id, create_date, ledger_account_control, ledger_account_name,
+               pre_end_balance, gl_special_code, gl_special_balance, freezers_qty, three_financing_amt
+        FROM hive.dw.dwd_fin_cust_balance WHERE cust_code=%s
+    """, [payload['customer_code']])
+
+
+def _balance_rows(payload, sql, params):
     connection = connect_read_source(payload['connection']['doris_connector'])
-    sql = 'SELECT * FROM hive.dw.dwd_fin_cust_balance WHERE company_code=%s AND cust_code=%s'
-    params = [payload['company_code'], payload['customer_code']]
     try:
         with connection.cursor() as cursor:
             cursor.execute(sql, params)
@@ -259,7 +271,8 @@ def failure(error):
 def main():
     try:
         payload = json.load(sys.stdin)
-        result = {'doris': doris, 'sap': sap, 'sap_credit': sap_credit}[sys.argv[1]](payload)
+        readers = {'doris': doris, 'refund_balances': refund_balances, 'sap': sap, 'sap_credit': sap_credit}
+        result = readers[sys.argv[1]](payload)
         print(json.dumps(result, ensure_ascii=False, default=str))
         return 0
     except Exception as error:
