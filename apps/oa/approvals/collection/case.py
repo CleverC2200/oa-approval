@@ -812,6 +812,8 @@ def _collect_case(
     ]
 
     declared_fields = _field_rows(workflow)
+    if config['flow_key'] == 'travel_expense':
+        travel_invoices.bind_fuel_invoice_period(declared_fields, invoice_evidence.get('invoices', []))
     warnings.extend({
         "code": "video_attachment_skipped",
         "resource_id": source.get("parent_resource_id") or source["resource_id"],

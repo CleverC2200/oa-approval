@@ -5,9 +5,48 @@ import re
 import time
 import urllib.parse
 from collections import Counter, defaultdict
+from datetime import date
 
 
 TRAIN_DETAIL_PATH = "/train/fcc/train/normal/detail"
+
+
+def _calendar_date(field):
+    if field.get('read_status') != 'present':
+        return None
+    value = field.get('value', '')
+    if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}|[0-9]{8}', value):
+        return None
+    try:
+        return date.fromisoformat(value)
+    except ValueError:
+        return None
+
+
+def bind_fuel_invoice_period(fields, invoices):
+    oil_rows = {f['path'].rsplit('.field[', 1)[0] for f in fields
+                if f['path'].startswith('detail[') and f['code'] == 'fylx'
+                and f['read_status'] == 'present' and f['value'] == '带车出差油补'}
+    paths = {f['path'] for f in fields if f['code'] == 'fphm' and f['path'].rsplit('.field[', 1)[0] in oil_rows}
+    if not paths:
+        return
+
+    def boundary(code):
+        candidates = [f for f in fields if f['code'] == code and f['path'].startswith('main[')]
+        return _calendar_date(candidates[0]) if len(candidates) == 1 else None
+
+    start, end = boundary('bxksrq'), boundary('bxjsrq')
+    years = []
+    if start and end and start <= end and end.year - start.year <= 1:
+        years = list(range(start.year, end.year + 1))
+    for invoice in invoices:
+        linked = paths.intersection(invoice['source_field_paths'])
+        if linked:
+            issued = _calendar_date(invoice['fields']['issue_date'])
+            invoice['fuel_invoice_period'] = {
+                'source_field_paths': sorted(linked), 'years': years,
+                'covers_issue_year': issued.year in years if issued and years else None,
+            }
 
 
 def _online_order_type(expense):

@@ -100,3 +100,32 @@ def test_only_verified_private_agent_receives_the_handoff(monkeypatch):
     send.side_effect = [{'messages': [receipt]}, {'chat_id': 'private', 'message_id': 'handoff'}]
     assert feedback.delegate(route, 'om_first', 'topic', '已确认', None, 'key') == 'handoff'
     assert send.call_args.args[1:5] == ('user', '+messages-send', '--chat-id', 'private')
+
+
+def test_partial_delivery_needs_later_human_reply_to_continue_open_issue(db, monkeypatch):
+    ticket = dict(state='open', open_prs=[], merged_prs=[112], sources=['om_first'])
+    agent = dict(message_id='delivery', thread_message_position='2')
+    human = dict(message_id='clarification', thread_message_position='1')
+    monkeypatch.setattr(feedback, 'thread', lambda route, source, human=None:
+                        ('topic', [agent]) if human is None else messages[human])
+    messages = {'clarification': human}
+    args = db, 111, ticket, 'session', 'codex/continue'
+    options = dict(route={}, followup=('om_first', 'clarification'))
+    with pytest.raises(ValueError, match='existing_or_closed_work'):
+        feedback.claim(*args)
+    with pytest.raises(ValueError, match='prior_delivery_unverified'):
+        feedback.claim(*args, **options)
+    db.execute("INSERT INTO deliveries(source,issue,pr,result,reply) VALUES('om_first',111,112,'交付','delivery')")
+    db.commit()
+    with pytest.raises(ValueError, match='later_human_reply_required'):
+        feedback.claim(*args, **options)
+    human['thread_message_position'] = '3'
+    with pytest.raises(ValueError, match='prior_delivery_unverified'):
+        feedback.claim(*args, route={}, followup=('om_other', 'clarification'))
+    for state, prs in [('closed', []), ('open', [113])]:
+        with pytest.raises(ValueError, match='existing_or_closed_work'):
+            feedback.claim(db, 111, dict(ticket, state=state, open_prs=prs), 'session', 'codex/continue', **options)
+    assert feedback.claim(*args, **options)['issue'] == 111
+    with pytest.raises(ValueError, match='already_claimed'):
+        feedback.claim(db, 111, ticket, 'other', 'codex/parallel', **options)
+    assert db.execute('SELECT accepted FROM deliveries').fetchone()[0] is None
