@@ -931,6 +931,24 @@ def _convert_structured(source: _ConversionSource, *, reader, success: str, fail
     return source.result(success, structured=[fact], path=str(source.path))
 
 
+def _word_owner_file(path: Path, siblings: list[dict]) -> bool:
+    if not path.name.startswith('~$') or not path.stem[2:] or path.stat().st_size != 162:
+        return False
+    record = path.read_bytes()
+    size, units = record[0], int.from_bytes(record[54:56], 'little')
+    if not (0 < size <= 53 and 0 < units <= 53) or any(record[1 + size:54]) or any(record[56 + 2 * units:]):
+        return False
+    try:
+        owner = record[1:1 + size].decode('gbk')
+        if not owner.isprintable() or owner != record[56:56 + 2 * units].decode('utf-16le'):
+            return False
+    except UnicodeError:
+        return False
+    candidates = (Path(str(item.get('path') or '')) for item in siblings)
+    return sum(1 for other in candidates if other.parent == path.parent and not other.name.startswith('~$')
+               and other.stem[4:] == path.stem[2:] and other.suffix.lower() in DOCX_EXTS and other.is_file()) == 1
+
+
 def _convert_docx(source: _ConversionSource, *, out_dir: Path) -> _ConversionResult:
     try:
         fact, images = docx_fact_and_images(source.path, resource_id=source.resource_id, out_dir=out_dir)
@@ -946,7 +964,7 @@ _STRUCTURED_READERS = {
 }
 
 
-def _convert_attachment(source: _ConversionSource, *, out_dir: Path,
+def _convert_attachment(source: _ConversionSource, *, out_dir: Path, siblings: list[dict],
                         compact_pdf: bool, compact_spreadsheet: bool) -> _ConversionResult:
     if not source.path.exists():
         return source.result('missing_file', path=str(source.path))
@@ -960,12 +978,13 @@ def _convert_attachment(source: _ConversionSource, *, out_dir: Path,
             body_read_status='not_read', image_count=0, reason='video_content_excluded')
     if suffix in PDF_EXTS | {'.doc', '.pptx'}:
         return _convert_pages(source, out_dir=out_dir, compact=compact_pdf)
-    if (suffix in SPREADSHEET_EXTS and source.path.name.startswith('~$')
+    word_owner = suffix in DOCX_EXTS and _word_owner_file(source.path, siblings)
+    if word_owner or (suffix in SPREADSHEET_EXTS and source.path.name.startswith('~$')
             and source.path.stat().st_size <= 512 and not zipfile.is_zipfile(source.path)
             and spreadsheet_images.is_ooxml_spreadsheet(source.path.with_name(source.path.name[2:]))):
-        return source.result('spreadsheet_read', structured=[{
+        return source.result('docx_read' if word_owner else 'spreadsheet_read', structured=[{
             'document_type': 'office_owner_file', 'summary': 'Office临时锁定文件，原件保留，不作为业务凭据。',
-            'key_text': ['此文件只记录Office编辑锁定信息；业务内容以同目录的对应工作簿为准。']}],
+            'key_text': ['此文件只记录Office编辑锁定信息；业务内容以同目录的对应原件为准。']}],
             path=str(source.path), image_count=0, reason='office_owner_file')
     if suffix in SPREADSHEET_EXTS | LEGACY_SPREADSHEET_EXTS:
         return _convert_spreadsheet(source, out_dir=out_dir, compact=compact_spreadsheet)
@@ -987,14 +1006,14 @@ class _Preparation:
         self.compact_spreadsheet = compact_spreadsheet
         self._spreadsheet_contents: dict[tuple[str, str], _ConversionResult] = {}
 
-    def convert(self, item: dict) -> _ResourceResult:
+    def convert(self, item: dict, siblings: list[dict]) -> _ResourceResult:
         source = _conversion_source(item)
         key = ((source.path.suffix.lower(), source.source_content_sha256)
                if source.path.suffix.lower() in SPREADSHEET_EXTS | LEGACY_SPREADSHEET_EXTS
                and not source.path.name.startswith('~$') and source.path.is_file() else None)
         result = self._spreadsheet_contents.get(key) if key is not None else None
         if result is None:
-            result = _convert_attachment(source, out_dir=self.out_dir, compact_pdf=self.compact_pdf,
+            result = _convert_attachment(source, out_dir=self.out_dir, siblings=siblings, compact_pdf=self.compact_pdf,
                                          compact_spreadsheet=self.compact_spreadsheet)
             if key is not None and all(entry.get('status') in SUCCESSFUL_PREPARATION_STATUSES | SKIPPED_PREPARATION_STATUSES
                                        for entry in result.manifest):
@@ -1010,10 +1029,11 @@ class _Preparation:
                 continue
             extracted = item.get('extracted_files') if isinstance(item.get('extracted_files'), list) else []
             results = []
-            for child in [entry for entry in extracted if isinstance(entry, dict)] if extracted else [item]:
+            children = [entry for entry in extracted if isinstance(entry, dict)] if extracted else [item]
+            for child in children:
                 started = monotonic()
                 try:
-                    result = self.convert(child)
+                    result = self.convert(child, children)
                 except Exception as error:
                     error.diagnostics = [{'stage': 'preparation', 'reason': 'preparation_exception',
                         'exception_type': type(error).__name__, 'attachment_ref': str(child.get('resource_id') or ''),

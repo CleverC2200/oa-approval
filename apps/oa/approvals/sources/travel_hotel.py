@@ -255,6 +255,14 @@ def _detail_subject_ref(
     return next(iter(matches)) if len(matches) == 1 else ""
 
 
+def stable_detail(detail: dict) -> str:
+    stable = dict(detail)
+    diagnostics = detail.get("diagnostics")
+    if isinstance(diagnostics, dict):
+        stable["diagnostics"] = {key: value for key, value in diagnostics.items() if key != "elapsed_ms"}
+    return json.dumps(stable, ensure_ascii=False, sort_keys=True)
+
+
 def fields_for_details(
     fields: list[dict[str, Any]],
     details: list[dict[str, Any]],
@@ -273,11 +281,7 @@ def fields_for_details(
                 continue
             subject_ref = f"travel_order:{order_no}"
         body = json.dumps(detail, ensure_ascii=False, sort_keys=True)
-        stable = dict(detail)
-        diagnostics = detail.get("diagnostics")
-        if isinstance(diagnostics, dict):
-            stable["diagnostics"] = {key: value for key, value in diagnostics.items() if key != "elapsed_ms"}
-        identity = (subject_ref, json.dumps(stable, ensure_ascii=False, sort_keys=True))
+        identity = (subject_ref, stable_detail(detail))
         if identity in seen:
             continue
         seen.add(identity)

@@ -141,3 +141,32 @@ def test_owner_file_pairing_is_not_reused_across_resources_or_plain_zip(tmp_path
         archive.writestr('ordinary.txt', 'not a workbook')
     with pytest.raises(RuntimeError, match='attachment_content_incomplete'):
         prepare_materials([{'resource_id': 'owner', 'path': str(owner)}], out_dir=tmp_path / 'plain-zip')
+
+
+@pytest.mark.parametrize('case', ['paired', 'invalid', 'missing', 'ambiguous', 'broken', 'other_directory'])
+def test_word_owner_requires_valid_record_and_unique_readable_archive_sibling(tmp_path, case):
+    import zipfile
+
+    owner = tmp_path / '~$行程.docx'
+    record = (b'\x04' + '测试'.encode('gbk')).ljust(54, b'\0') + (b'\x02\0' + '测试'.encode('utf-16le')).ljust(108, b'\0')
+    owner.write_bytes(record if case != 'invalid' else record[:-1] + b'x')
+    children = [{'resource_id': 'a::1', 'parent_resource_id': 'a', 'path': str(owner)}]
+    for index, prefix in enumerate(['费用报销', '其他说明'] if case == 'ambiguous' else ['费用报销'], 2):
+        document = tmp_path / (prefix + '行程.docx')
+        if case == 'other_directory':
+            document = tmp_path / 'other' / document.name
+            document.parent.mkdir()
+        with zipfile.ZipFile(document, 'w') as archive:
+            if case != 'broken':
+                archive.writestr('word/document.xml', '<document><body><p><t>receipt</t></p></body></document>')
+        if case != 'missing':
+            children.append({'resource_id': f'a::{index}', 'parent_resource_id': 'a', 'path': str(document)})
+    archive_item = {'resource_id': 'a', 'extracted_files': children}
+    if case != 'paired':
+        with pytest.raises(RuntimeError, match='attachment_content_incomplete'):
+            prepare_materials([archive_item], out_dir=tmp_path / 'prepared')
+        return
+    lock, body = prepare_materials([archive_item], out_dir=tmp_path / 'prepared').to_record()['structured_contents']
+    assert (lock['document_type'], lock['resource_id'], lock['parent_resource_id']) == ('office_owner_file', 'a::1', 'a')
+    assert body['resource_id'] == 'a::2' and body['key_text'] == ['receipt']
+    assert owner.read_bytes() == record

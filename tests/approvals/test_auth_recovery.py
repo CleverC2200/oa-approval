@@ -1,4 +1,5 @@
 from functools import partial
+import json
 from pathlib import Path
 
 import pytest
@@ -20,7 +21,7 @@ def unavailable():
     raise AuthFailure('oa_auth_applytoken_failed', {'stage': 'applytoken'})
 
 
-def interrupted(tmp_path, count=1):
+def interrupted(tmp_path, count=1, *, extra_material=None):
     app, api = service(tmp_path)
     api.rows = [dict(api.rows[0], request_id=str(101 + index)) for index in range(count)]
     api.node = '10'
@@ -30,7 +31,7 @@ def interrupted(tmp_path, count=1):
 
     def collector(rid, **options):
         row = next(row for row in api.rows if row['request_id'] == rid)
-        return dict(collect(rid, **options), current_node_id=api.node, workflow_key=row['workflow_key'])
+        return dict(collect(rid, **options), current_node_id=api.node, workflow_key=row['workflow_key'], **(extra_material or {}))
 
     app.collector = collector
     run = app.pending(hourly=True, batch_size=count)
@@ -192,3 +193,43 @@ def test_hourly_cli_rechecks_authorization_after_closed_owner(tmp_path, monkeypa
     assert ready['recovered_run']['run_id'] == run
     assert ready['tasks'][0]['id'] == 1 and closed['status'] == 'closed'
     assert status(app)[0]['recovery_count'] == 0 and not api.posts
+
+
+@pytest.mark.parametrize('change', ['timing_and_midnight', 'address', 'calendar_day', 'page', 'read_status', 'raw'])
+def test_travel_recovery_compares_business_facts_across_midnight(tmp_path, change):
+    def evidence(elapsed, labels):
+        week = '1\n' + ''.join(f'{label}\t{day}\n' for day, label in enumerate(labels, 2)) + '初七'
+        page = '出差今天\n日\t一\t二\t三\t四\t五\t六\n' + week
+        hotel = json.dumps({'hotel_address': 'A', 'diagnostics': {'elapsed_ms': elapsed}})
+        return dict(attachment_scan={'diagnostics': [{'stage': 'hotel_detail', 'elapsed_ms': elapsed, 'read_status': 'read'}]},
+                    authority_facts=[dict(name='商旅页面内容', source='travel_platform', value=page),
+                                     dict(name='商旅住宿订单详情', source='travel_platform', table='travel_order',
+                                          value=hotel, raw_value=hotel)])
+
+    data = evidence(120, ['初一', '今天', '明天', '后天', '初五', '初六'])
+    app, api, run, stop = interrupted(tmp_path, extra_material=data)
+    app.close(run, stop=stop)
+    data.update(evidence(230, ['初一', '初二', '今天', '明天', '后天', '初六']))
+    page, hotel = data['authority_facts']
+    if change == 'address':
+        hotel['value'] = hotel['value'].replace('A', 'B')
+    if change == 'raw':
+        hotel['raw_value'] = hotel['raw_value'].replace('A', 'B')
+    if change == 'calendar_day':
+        page['value'] = page['value'].replace('\t3', '\t4')
+    if change == 'page':
+        page['value'] = page['value'].replace('出差今天', '出差明天')
+    if change == 'read_status':
+        data['attachment_scan']['diagnostics'][0]['read_status'] = 'failed'
+    restored = app.pending(hourly=True, recover_auth_workflows=['travel_expense'])
+    if change == 'timing_and_midnight':
+        review(app, restored['run_id'], 1, 'updated')
+        saved = json.loads(Path(app.store.latest_review(1)['material_file']).read_text())
+        assert saved['authority_facts'] == data['authority_facts']
+        assert app.submit(1, confirm_write=True)['status'] == 'submitted'
+        assert api.posts == [('101', 'updated')]
+    else:
+        with pytest.raises(ValueError, match='auth_recovery_material_changed'):
+            app.collect(restored['run_id'], expected_task_id=1)
+        assert not api.posts
+    app.close(restored['run_id'])
