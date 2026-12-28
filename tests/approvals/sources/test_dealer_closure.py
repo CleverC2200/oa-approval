@@ -228,3 +228,71 @@ def test_ai_stage_does_not_relax_invalid_or_currently_required_fields(monkeypatc
     monkeypatch.setattr(source, '_worker', lambda *a: pytest.fail('must not read accounts'))
     with pytest.raises(RuntimeError, match=code):
         source.read(SimpleNamespace(pending_rows=lambda: [delivery()]), data, [])
+
+
+@pytest.mark.parametrize(('header', 'expected'), [
+    (('4', 1), True), (('1', 1), False), (('4', 0), False), ((None, 1), False), (None, None), ('foreign', 'error'), ('duplicate', 'error'),
+])
+def test_closure_uses_only_its_own_refund_contract_header(monkeypatch, context, tmp_path, header, expected):
+    import sys
+    from apps.oa.approvals.sources import dealer_finance
+
+    connector = tmp_path / 'connector.py'
+    connector.write_text("""
+from contextlib import closing
+import sqlite3
+
+class Cursor(sqlite3.Cursor):
+    def execute(self, sql, args=()):
+        if sql == 'START TRANSACTION READ ONLY':
+            return super().execute('PRAGMA query_only = ON')
+        return super().execute(sql.replace('%s', '?'), args)
+
+class Connection(sqlite3.Connection):
+    def cursor(self):
+        return closing(super().cursor(Cursor))
+
+def connect():
+    db = sqlite3.connect(':memory:', factory=Connection)
+    db.execute("attach database ':memory:' as `sn-dms`")
+    db.execute('create table `sn-dms`.dms_contract_refund_apply(contract_code, customer_code, contract_subject)')
+    db.execute('create table `sn-dms`.dms_contract_header(contract_code, customer_code, contract_subject, contract_status, delete_status)')
+    db.execute("insert into `sn-dms`.dms_contract_refund_apply values('R1','0099000001','D001')")
+    db.execute("insert into `sn-dms`.dms_contract_header values('R2','99000001','D001','4',1)")
+    if HEADER in ('foreign', 'duplicate'):
+        db.execute("insert into `sn-dms`.dms_contract_header values('R1','99000001','D002','4',1)")
+    if HEADER == 'duplicate':
+        db.execute("insert into `sn-dms`.dms_contract_header values('R1','99000001','D001','4',1)")
+    if isinstance(HEADER, tuple):
+        db.execute("insert into `sn-dms`.dms_contract_header values('R1','99000001','D001',?,?)", HEADER)
+    db.commit()
+    return db
+""".replace('HEADER', repr(header)))
+    connector.chmod(0o600)
+    monkeypatch.setattr(dealer_finance, 'connection_settings', lambda: {'refund_dms_connector': str(connector)})
+    monkeypatch.setattr(source, 'settings', lambda: {'doris_python': sys.executable})
+    monkeypatch.setattr(source, '_worker', lambda mode, payload, config:
+                        {'rows': []} if mode == 'doris' else dict(payload))
+    refund = [{'contractSubject': 'D001', 'contractCode': 'R1', 'customerCode': '99000001'},
+              {'contractSubject': 'D002', 'contractCode': 'R2', 'customerCode': '99000001'}]
+    monkeypatch.setattr(source, '_dms', lambda customer, tag, config: {'response': {
+        'result': refund if tag == 'queryLatestRefundApplyByCustomerCode' else None}})
+    form = workflow()
+    for field in form['workflowMainTableInfo']['requestRecords'][0]['workflowRequestTableFields']:
+        if field['fieldName'] == 'yetk':
+            field['fieldValue'] = '0'
+        if field['fieldName'] == 'sftk':
+            field['fieldValue'] = '1'
+    api = SimpleNamespace(pending_rows=lambda: [delivery()])
+    assert source.read(api, form, [])['refund_signatures'] == []
+    next(field for field in form['workflowMainTableInfo']['requestRecords'][0]['workflowRequestTableFields']
+         if field['fieldName'] == 'sftk')['fieldValue'] = '0'
+    if expected == 'error':
+        with pytest.raises(RuntimeError, match='temporary_refund_dms_header_identity_invalid'):
+            source.read(api, form, [])
+        return
+    facts = source.read(api, form, [])
+    assert facts['dms']['queryLatestRefundApplyByCustomerCode']['response']['result'] == refund
+    assert facts['refund_signatures'] == ([] if header is None else [{
+        'company_code': 'D001', 'customer_code': '99000001', 'contract_code': 'R1',
+        'contract_status': header[0], 'delete_status': header[1], 'dms_signature_completed': expected}])
