@@ -32,7 +32,10 @@ def validate_assessment(task, value):
                 or not path.is_file() or path.is_symlink()):
             raise ValueError('review_evidence_unbound')
         evidence[str(path)] = file_digest(path)
-    return {key: value[key] for key in ('task_id', 'material_sha256', 'status', 'reason', 'rule_basis')
+    keys = ('task_id', 'material_sha256', 'status', 'reason', 'rule_basis')
+    if 'workflow_key' in task and task['workflow_key'] == 'travel_expense' and value['status'] in {'complete', 'business_pending'}:
+        keys += ('mileage_km',)
+    return {key: value[key] for key in keys
             if key in value} | {'evidence_files': list(evidence), 'evidence_sha256': evidence}
 
 
