@@ -138,23 +138,7 @@ def test_six_finance_collectors_preserve_same_invoice_coverage(config, monkeypat
     })
     api = InvoiceApi(config=config)
     if config['flow_key'] == 'travel_expense':
-        original = api.request_context
-
-        def request_context(request_id):
-            workflow, resources = original(request_id)
-            workflow['workflowMainTableInfo'] = {'requestRecords': [{
-                'workflowRequestTableFields': [{
-                    'fieldName': 'lcbh', 'fieldShowName': '流程编号',
-                    'fieldShowValue': 'SYNTHETIC-TRAVEL',
-                }, {'fieldName': 'fjsl', 'fieldShowName': '附件数量', 'fieldShowValue': '0'}],
-            }]}
-            return workflow, resources
-
-        api.request_context = request_context
-        monkeypatch.setattr(travel_browser.BrowserAdapter, 'ensure_available', staticmethod(lambda: True))
-        recorded_observations(monkeypatch, lambda *_a, **_k: [{
-            'text': 'SYNTHETIC-TRAVEL', 'resources': [], 'attachment_scan_status': 'empty',
-        }])
+        travel_context(api, monkeypatch)
     material = collect_case('synthetic-request', oa_api=api, configs=[config],
                             allow_browser_download=config['flow_key'] == 'travel_expense', source_policy=POLICY)
     invoice = material['invoice_evidence']['invoices'][0]
@@ -198,3 +182,81 @@ def test_missing_or_malformed_consumption_keeps_invoice_identity(extension, stat
     invoice = collect()['invoice_evidence']['invoices'][0]
     assert invoice['invoice_no'] == NUMBER
     assert invoice['consumption'] == {'read_status': status, 'summary': '', 'items': []}
+
+
+def travel_context(api, monkeypatch, *dates):
+    original = api.request_context
+
+    def request_context(request_id):
+        workflow, resources = original(request_id)
+        workflow['workflowMainTableInfo'] = {'requestRecords': [{
+            'workflowRequestTableFields': [{
+                'fieldName': 'lcbh', 'fieldShowName': '流程编号',
+                'fieldShowValue': 'SYNTHETIC-TRAVEL',
+            }, {'fieldName': 'fjsl', 'fieldShowName': '附件数量', 'fieldShowValue': '0'}, *dates],
+        }]}
+        return workflow, resources
+
+    api.request_context = request_context
+    monkeypatch.setattr(travel_browser.BrowserAdapter, 'ensure_available', staticmethod(lambda: True))
+    recorded_observations(monkeypatch, lambda *_a, **_k: [{
+        'text': 'SYNTHETIC-TRAVEL', 'resources': [], 'attachment_scan_status': 'empty',
+    }])
+
+
+@pytest.mark.parametrize('start,end,issued,years,covered', [
+    ('2025-12-01', '2025-12-31', '2025-01-01', [2025], True),
+    ('2025-12-01', '2025-12-31', '2026-01-01', [2025], False),
+    ('2025-12-21', '2026-01-20', '2025-01-01', [2025, 2026], True),
+    ('2025-12-21', '2026-01-20', '2026-12-31', [2025, 2026], True),
+    ('2025-12-21', '2026-01-20', '2024-12-31', [2025, 2026], False),
+    ('2025-12-21', '2026-01-20', '2027-01-01', [2025, 2026], False),
+    ('2025-12-21', '2026-01-20', '', [2025, 2026], None),
+    ('2025-12-21', '2026-01-20', '2026-02-29', [2025, 2026], None),
+    ('2025-12-21', '', '2025-01-01', [], None),
+    ('2026-01-20', '2025-12-21', '2025-01-01', [], None),
+    ('2024-12-21', '2026-01-20', '2025-01-01', [], None),
+])
+def test_fuel_invoice_years_follow_main_period_and_own_expense(monkeypatch, cloud_http, start, end, issued, years, covered):
+    config = {'flow_key': 'travel_expense', 'workflow_id': '138023', 'workflow_name': '差旅费报销流程'}
+
+    def field(name, value):
+        return {'fieldName': name, 'fieldShowValue': value}
+
+    def line(kind, data_id, number):
+        return [field('fylx', kind), {'fieldName': 'fphm', 'fieldShowName': '发票号码',
+                                    'fieldValue': data_id, 'fieldShowValue': number}]
+
+    cloud_http['101']['comm_info']['pro'] = {'cname': '电子发票', 'date': issued}
+    other = '00000000000000000202'
+    cloud_http['202'] = {'number': other, 'comm_info': {'pro': {'date': '2024-01-01'}}}
+    api = InvoiceApi(config=config, rows=[line('带车出差油补', '101', NUMBER), line('交通费', '202', other)])
+    travel_context(api, monkeypatch, field('bxrq', '2026-01-30'), field('bxksrq', start), field('bxjsrq', end))
+    material = collect_case('synthetic-request', oa_api=api, configs=[config],
+                            allow_browser_download=True, source_policy=POLICY)
+    fuel, transport = material['invoice_evidence']['invoices']
+    assert fuel['fuel_invoice_period']['years'] == years
+    assert fuel['fuel_invoice_period']['covers_issue_year'] is covered
+    assert 'fuel_invoice_period' not in transport
+
+
+def test_same_fuel_line_compares_each_invoice_separately(monkeypatch, cloud_http):
+    other = '00000000000000000202'
+    cloud_http['101']['id'] = 'cloud-101'
+    cloud_http['202'] = {'id': 'cloud-202', 'number': other, 'comm_info': {'pro': {'date': '20241231'}}}
+    config = {'flow_key': 'travel_expense', 'workflow_id': '138023', 'workflow_name': '差旅费报销流程'}
+    api = InvoiceApi(config=config, rows=[[
+        {'fieldName': 'fylx', 'fieldShowValue': '带车出差油补'},
+        {'fieldName': 'fphm', 'fieldShowName': '发票号码', 'fieldValue': '101,202',
+         'fieldShowValue': f'{NUMBER},{other}'},
+    ]])
+    travel_context(api, monkeypatch,
+                   {'fieldName': 'bxksrq', 'fieldShowValue': '2025-12-01'},
+                   {'fieldName': 'bxjsrq', 'fieldShowValue': '2026-01-31'})
+    material = collect_case('synthetic-request', oa_api=api, configs=[config],
+                            allow_browser_download=True, source_policy=POLICY)
+    invoices = material['invoice_evidence']['invoices']
+    assert {x['invoice_no']: x['fuel_invoice_period']['covers_issue_year'] for x in invoices} == {
+        NUMBER: True, other: False}
+    for invoice in invoices:
+        assert invoice['fuel_invoice_period']['source_field_paths'] == ['detail[0].row[0].field[1]']

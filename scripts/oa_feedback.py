@@ -85,11 +85,29 @@ def ledger(directory):
     return db
 
 
-def claim(db, number, ticket, session, branch):
-    if ticket['state'] != 'open' or ticket['open_prs'] or ticket['merged_prs']:
+def require_later_reply(db, route, source, issue, prs, message_id):
+    records = db.execute('SELECT pr,reply FROM deliveries WHERE source=? AND issue=?', (source, issue))
+    replies = {row['pr']: row['reply'] for row in records if row['reply']}
+    if not prs or not set(prs).issubset(replies):
+        raise ValueError('prior_delivery_unverified')
+    _, answers = thread(route, source)
+    human = thread(route, source, human=message_id)
+    earlier = {m['message_id'] for m in answers
+               if int(m['thread_message_position']) < int(human['thread_message_position'])}
+    if any(replies[pr] not in earlier for pr in prs):
+        raise ValueError('later_human_reply_required')
+
+
+def claim(db, number, ticket, session, branch, *, route=None, followup=None):
+    if ticket['state'] != 'open' or ticket['open_prs'] or (ticket['merged_prs'] and not followup):
         raise ValueError('existing_or_closed_work')
     if not session.strip() or not branch.startswith('codex/'):
         raise ValueError('isolated_session_required')
+    if followup:
+        source, message = followup
+        if source not in ticket['sources']:
+            raise ValueError('prior_delivery_unverified')
+        require_later_reply(db, route, source, number, ticket['merged_prs'], message)
     with db:
         db.execute('INSERT OR IGNORE INTO claims(issue,session,branch) VALUES(?,?,?)', (number, session, branch))
         row = db.execute('SELECT * FROM claims WHERE issue=?', (number,)).fetchone()
@@ -247,6 +265,8 @@ def main():
         cmd = commands.add_parser(name)
         cmd.add_argument('--issue', required=True, type=int)
         cmd.add_argument('--session', required=True)
+        if name == 'claim':
+            cmd.add_argument('--followup', nargs=2, metavar=('SOURCE', 'MESSAGE'))
     for name in ('deliver', 'accept'):
         cmd = commands.add_parser(name)
         cmd.add_argument('--issue', type=int, required=True)
@@ -281,7 +301,8 @@ def main():
                            (args.source, topic, args.need))
                 return {'tracked': topic}
         if args.action == 'claim':
-            return claim(db, args.issue, issues[args.issue], args.session, run('git', 'branch', '--show-current'))
+            return claim(db, args.issue, issues[args.issue], args.session, run('git', 'branch', '--show-current'),
+                         route=route, followup=args.followup)
         if args.action == 'release':
             with db:
                 return {'released': db.execute('DELETE FROM claims WHERE issue=? AND session=?',
@@ -295,14 +316,8 @@ def main():
         if args.action == 'deliver':
             return deliver(db, route, args.source, args.issue, args.pr or 0, args.text.strip(),
                            send=args.send, receipt=args.receipt)
-        _, answers = thread(route, args.source)
-        message = thread(route, args.source, human=args.message)
         key = (args.source, args.issue, args.pr or 0)
-        record = db.execute('SELECT reply FROM deliveries WHERE source=? AND issue=? AND pr=?', key).fetchone()
-        if not record or not any(m['message_id'] == record['reply'] and
-                                 int(m['thread_message_position']) < int(message['thread_message_position'])
-                                 for m in answers):
-            raise ValueError('later_human_reply_required')
+        require_later_reply(db, route, args.source, args.issue, [args.pr or 0], args.message)
         with db:
             return {'accepted': db.execute(
                 'UPDATE deliveries SET accepted=? WHERE source=? AND issue=? AND pr=? AND accepted IS NULL',
