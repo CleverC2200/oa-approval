@@ -54,6 +54,8 @@
 
 创建、查询或处理工程议题时，读取 [GitHub tracker 约定](docs/agents/issue-tracker.md)。
 
+AI 审批群反馈均按 [受理与原帖回执](docs/agents/issue-tracker.md#受理与原帖回执) 执行。独立会话接手同一事项也要先查台账、开放及草稿 PR、已合并结果，修复前领取对应 Issue。交付人负责逐原帖交给豆八哥并读回，回执未核实的保持待核，不能以合并、上线或私聊送达代替。
+
 ### Triage labels
 
 分类议题或调整处理状态时，读取 [triage 标签映射](docs/agents/triage-labels.md)。
