@@ -61,7 +61,10 @@ def mileage_review(tmp_path, monkeypatch, capsys):
             '--recognition-file', recognition)
         assert code == 0 and dispatched['status'] == 'reviewing', dispatched
 
-        def deliver(opinion, *, observation=None, locator='第1页／水印'):
+        from apps.oa.materials.resources import image_locations
+        pages = [loc['evidence_ref'] for loc, _ in image_locations(json.loads(path.read_text())['prepared']['images'])]
+
+        def deliver(opinion, *, observation=None, locator='第1页／水印', mileage_km=None):
             opinion_file = path.parent / 'opinion.txt'
             opinion_file.write_text(opinion)
             evidence_files = [str(path), recognition]
@@ -74,10 +77,13 @@ def mileage_review(tmp_path, monkeypatch, capsys):
                     'source': 'agent', 'status': 'read', 'content': observation}]))
                 evidence_files.append(str(observations))
                 options += ['--observations-file', str(observations)]
+            if mileage_km:
+                mileage_km = [[pages[i], start, pages[j], end] for i, start, j, end in mileage_km]
             assessment = path.parent / 'review.json'
             assessment.write_text(json.dumps({'task_id': task['id'], 'material_sha256': dispatched['material_sha256'],
                 'status': 'business_pending', 'reason': 'Synthetic review with a pending question',
-                'rule_basis': '第 6 项油补', 'evidence_files': evidence_files}))
+                'rule_basis': '第 6 项油补', 'evidence_files': evidence_files,
+                **({'mileage_km': mileage_km} if mileage_km is not None else {})}))
             return invoke('deliver', '--task-id', task_id, '--agent-id', dispatched['agent_id'],
                 '--material-file', str(path), '--material-sha256', dispatched['material_sha256'],
                 '--opinion-file', str(opinion_file), '--review-file', str(assessment), *options)
@@ -223,3 +229,26 @@ def test_mileage_observation_can_supply_the_photo_date_when_report_has_no_date(m
     assert deliver(opinion, observation='4月9日里程照片上传人：样例乙。',
                    locator='material:prepared.images.demo-pdf.2#水印')[1]['status'] == 'reviewed'
     assert inspect('preview')[1]['opinion'] == opinion
+
+
+def test_calculated_mileage_must_match_whole_odometer_readings_even_when_period_pending(mileage_review):
+    prepare, inspect = mileage_review
+    deliver = prepare('样例甲', 'ODO 12341 km', 'ODO 13661 km')
+    pairs = [[0, '12341', 1, '13661']]
+    wrong = '⚠️ 6、油补：按候选起止照片计算132 km，比申报1,320 km少1,188 km。日期待核。'
+    for readings in [None, pairs, [], pairs * 2]:
+        code, rejected = deliver(wrong, mileage_km=readings)
+        assert code == 1 and rejected['error'] == 'travel_mileage_calculation_invalid'
+    assert inspect('show')[1]['reviews'] == []
+    final = '⚠️ 6、油补：照片计算里程 1,320 km，申报 1320 km；本期归属待核。'
+    assert deliver(final, mileage_km=pairs)[1]['status'] == 'reviewed'
+    assert inspect('preview')[1]['opinion'] == final
+
+
+def test_mileage_sums_individual_intervals_and_rejects_duplicate_or_inverted_pairs(mileage_review):
+    prepare, _ = mileage_review
+    deliver = prepare('样例甲', 'ODO 100.1 km', 'ODO 110.2 km', 'ODO 200.3 km', 'ODO 210.5 km')
+    pairs = [[0, '100.1', 1, '110.2'], [2, '200.3', 3, '210.5']]
+    for readings, total in [(pairs, '110.4'), ([pairs[0]] * 2, '20.2'), ([[0, '7', 1, '3']], '4')]:
+        assert deliver(f'✅ 6、油补：核实里程合计 {total} km，与申报一致。', mileage_km=readings)[0] == 1
+    assert deliver('✅ 6、油补：核实里程合计 20.3 km，与申报一致。', mileage_km=pairs)[0] == 0

@@ -1,5 +1,6 @@
 import re
 from dataclasses import dataclass, field
+from decimal import Decimal
 
 from apps.oa.materials.resources import image_locations
 
@@ -218,3 +219,36 @@ def validate_uploader_opinion(material, recognition, observations, opinion):
         if _PROXY_UPLOAD.search(_NEGATED_PROXY.sub('', sentence)) and not (differs or continued):
             raise ValueError('travel_mileage_uploader_conflict')
         previous_difference = differs
+
+
+_MILEAGE_TOTAL = re.compile(
+    r'(?:核实里程(?:合计)?|照片计算里程|计算(?:里程)?|合计里程)\s*[:：为]?\s*'
+    r'(\d+(?:[,，]\d{3})*(?:\.\d+)?)\s*(?:km|公里|千米)', re.I)
+
+
+def validate_mileage_total(material, pairs, opinion):
+    totals = [Decimal(n.replace(',', '').replace('，', '')) for sentence in _oil_sentences(opinion)
+              for n in _MILEAGE_TOTAL.findall(sentence)]
+    if not totals and pairs is None:
+        return
+    if not isinstance(pairs, list) or not pairs or len(totals) != 1:
+        raise ValueError('travel_mileage_calculation_invalid')
+    pages = {loc['evidence_ref'] for loc, _ in image_locations(material.get('prepared', {}).get('images', []))}
+    readings = {}
+    used = set()
+    total = Decimal(0)
+    for pair in pairs:
+        if not isinstance(pair, list) or len(pair) != 4 or not all(isinstance(x, str) for x in pair):
+            raise ValueError('travel_mileage_calculation_invalid')
+        first, start, last, end = pair
+        for ref, value in ((first, start), (last, end)):
+            if ref.split('#', 1)[0] not in pages or not re.fullmatch(r'[0-9]{1,10}(?:\.[0-9]{1,6})?', value):
+                raise ValueError('travel_mileage_calculation_invalid')
+            if readings.setdefault(ref, Decimal(value)) != Decimal(value):
+                raise ValueError('travel_mileage_calculation_invalid')
+        if first == last or (first, last) in used or readings[first] > readings[last]:
+            raise ValueError('travel_mileage_calculation_invalid')
+        used.add((first, last))
+        total += readings[last] - readings[first]
+    if total != totals[0]:
+        raise ValueError('travel_mileage_calculation_invalid')
