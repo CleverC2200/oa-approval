@@ -21,11 +21,15 @@ def _customer(value):
     return customer
 
 
-def _settings():
+def connection_settings():
     path = stable_env_file().with_name('dealer-finance.json')
     if path.is_symlink() or not path.is_file() or path.stat().st_mode & 0o077:
         raise ValueError('dealer_finance_configuration_unavailable')
-    settings = json.loads(path.read_text())
+    return json.loads(path.read_text())
+
+
+def _settings():
+    settings = connection_settings()
     groups = [[_customer(code) for code in group] for group in settings['adjustment_groups']]
     codes = [code for group in groups for code in group]
     if len(groups) != 2 or any(len(group) < 2 for group in groups) or len(codes) != len(set(codes)):

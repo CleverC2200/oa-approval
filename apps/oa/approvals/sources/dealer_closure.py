@@ -259,6 +259,17 @@ def read(api, workflow, resources):
         tags += [
         'queryLatestSignedBillByCustomerCode', 'queryLatestRefundApplyByCustomerCode',
         'queryPaymentAccountReportByCustomerCode']
+    dms = {tag: _dms(customer, tag, config) for tag in tags}
+    refund = dms.get('queryLatestRefundApplyByCustomerCode', {}).get('response', {}).get('result')
+    documents = refund if isinstance(refund, list) else [refund] if refund else []
+    codes = sorted({row['contractCode'] for row in documents
+                    if row.get('contractSubject') == company and row.get('contractCode')})
+    signatures = []
+    if codes:
+        from apps.oa.approvals.sources import dealer_finance, temporary_refund_dms
+
+        connector = Path(dealer_finance.connection_settings()['refund_dms_connector'])
+        signatures = temporary_refund_dms.closure_signatures(connector, company, customer, codes)
     confirmation = [r for r in config.get('freezer_none_confirmations', [])
         if r.get('request_id') == context['request_id'] and r.get('task_instance_id') == context['task_instance_id']
         and r.get('company_code') == company and r.get('customer_code') == customer]
@@ -266,7 +277,7 @@ def read(api, workflow, resources):
             'form_snapshot': _form_snapshot(workflow, resources),
             'submission_context': context, 'branch_context': branch_context, 'bi': bi, 'sap': sap,
             'history': {'source': 'official_sql.dealer_closure_history', 'complete': True, 'rows': history},
-            'dms': {tag: _dms(customer, tag, config) for tag in tags},
+            'dms': dms, 'refund_signatures': signatures,
             'resource_inventory': {'source': 'getRequestResources', 'request_id': context['request_id'],
                                    'resource_count': len(resources)},
             'freezer_none_confirmation': confirmation[0] if len(confirmation) == 1 else None}

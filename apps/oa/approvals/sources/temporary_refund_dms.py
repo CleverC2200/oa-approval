@@ -104,12 +104,41 @@ def _check_reported_accounts(documents, reports):
         }
 
 
-def _collect(connector, company, customers, statement_month, account_reports):
+def _closure_signatures(cursor, customer, company, codes):
+    results = []
+    for code in codes:
+        cursor.execute("""
+            SELECT r.contract_code, r.customer_code, r.contract_subject, h.customer_code, h.contract_subject,
+                   h.contract_status, h.delete_status
+            FROM `sn-dms`.dms_contract_refund_apply r
+            JOIN `sn-dms`.dms_contract_header h ON h.contract_code=r.contract_code
+            WHERE r.contract_code=%s AND r.contract_subject=%s AND r.customer_code IN (%s,%s)
+            LIMIT 2
+        """, (code, company, customer, customer.zfill(10)))
+        rows = cursor.fetchall()
+        if not rows:
+            continue
+        if len(rows) != 1:
+            raise ValueError('temporary_refund_dms_header_identity_invalid')
+        contract, applicant, subject, holder, issuer, status, active = rows[0]
+        if (contract != code or subject != company or issuer != company
+                or str(applicant).lstrip('0') != customer or str(holder).lstrip('0') != customer):
+            raise ValueError('temporary_refund_dms_header_identity_invalid')
+        results.append({'contract_code': code, 'company_code': company, 'customer_code': customer,
+                        'contract_status': status, 'delete_status': active,
+                        'dms_signature_completed': str(status) == '4' and str(active) == '1'})
+    return results
+
+
+def _collect(connector, company, customers, statement_month=None, account_reports=None, closure_codes=None):
     with closing(connect_read_source(connector)) as connection:
         try:
             results = {}
             with connection.cursor() as cursor:
                 cursor.execute('START TRANSACTION READ ONLY')
+                if closure_codes is not None:
+                    customer, = customers
+                    return _closure_signatures(cursor, customer, company, closure_codes)
                 for customer in customers:
                     documents = _query(cursor, REFUND_APPLICATIONS, customer, company)
                     _check_reported_accounts(documents, account_reports[customer])
@@ -125,6 +154,14 @@ def _collect(connector, company, customers, statement_month, account_reports):
 
 
 def read(connector: Path, company, customers, statement_month):
+    return _run(connector, company, customers, statement_month=statement_month)
+
+
+def closure_signatures(connector: Path, company, customer, codes):
+    return _run(connector, company, [customer.lstrip('0')], closure_codes=codes)
+
+
+def _run(connector, company, customers, *, statement_month=None, closure_codes=None):
     if (not connector.is_absolute() or connector.suffix != '.py' or connector.is_symlink()
             or not connector.is_file() or PROJECT_ROOT.resolve() in connector.resolve().parents):
         raise ValueError('temporary_refund_dms_connector_invalid')
@@ -132,13 +169,15 @@ def read(connector: Path, company, customers, statement_month):
     if metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
         raise ValueError('temporary_refund_dms_connector_not_private')
     config = dealer_closure.settings()
+    payload = {'connector': str(connector), 'company': company, 'customers': customers}
     try:
+        if closure_codes is not None:
+            payload['closure_codes'] = closure_codes
+        else:
+            payload['statement_month'] = statement_month
+            payload['account_reports'] = {customer: _reported_accounts(customer, config) for customer in customers}
         completed = subprocess.run(
-            [config['doris_python'], '-B', '-m', __name__],
-            input=json.dumps({'connector': str(connector), 'company': company, 'customers': customers,
-                              'statement_month': statement_month,
-                              'account_reports': {customer: _reported_accounts(customer, config)
-                                                  for customer in customers}}),
+            [config['doris_python'], '-B', '-m', __name__], input=json.dumps(payload),
             cwd=PROJECT_ROOT, env={k: v for k, v in os.environ.items() if not k.startswith('OA_')},
             text=True, capture_output=True, timeout=60,
         )
