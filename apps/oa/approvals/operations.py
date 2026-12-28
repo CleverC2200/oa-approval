@@ -366,9 +366,10 @@ class Approval:
             if not any('附件完整性' in line and disclosure in line for line in opinion.splitlines()):
                 raise ValueError('attachment_exception_opinion_missing_resource')
         if task['workflow_key'] == 'travel_expense':
-            from apps.oa.approvals.travel_mileage import validate_uploader_opinion
+            from apps.oa.approvals.travel_mileage import validate_mileage_total, validate_uploader_opinion
 
             validate_uploader_opinion(material, recognition, observations, opinion)
+            validate_mileage_total(material, assessment.get('mileage_km'), opinion)
         directory = Path(material_file).parent / 'deliveries' / uuid4().hex
         directory.mkdir(parents=True)
         files = []
