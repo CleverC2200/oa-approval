@@ -117,10 +117,12 @@ def test_preaccrual_batches_cover_document_keys_and_keep_customer_details(monkey
 
 
 @pytest.mark.parametrize('merged_credit', [False, True])
-def test_business_credit_accepts_sap_payer_scope_and_filtered_group_messages(monkeypatch, merged_credit):
+@pytest.mark.parametrize('credit_block', ['', 'X'])
+def test_payer_credit_response_keeps_applicant_credit_block_independent(monkeypatch, merged_credit, credit_block):
     connection = SapRecording()
     connection.tables['KNVP'] = [{'KUNNR': '0099000001', 'VKORG': 'D001', 'PARVW': 'RG', 'KUNN2': '0099000002'}]
     connection.tables['T014'] = [{'KKBER': 'SN01', 'WAERS': 'CNY'}]
+    connection.tables['KNKK'][0].update(KKBER='SN01', KNKLI='0099000002', CRBLB=credit_block)
     if merged_credit:
         connection.tables['ZTCREDITLIMIT01'] = [
             {'ZJXS': '001', 'ZJXSBM': '0099000001'}, {'ZJXS': '001', 'ZJXSBM': '0099000003'},
@@ -143,6 +145,13 @@ def test_business_credit_accepts_sap_payer_scope_and_filtered_group_messages(mon
     assert result['credit_limit']['remaining_order_limit'] == '-638.62'
     assert result['credit_limit']['response']['RETURN'] == connection.credit_response['RETURN']
     assert result['credit_currencies']['SN01']['rows'] == [{'KKBER': 'SN01', 'WAERS': 'CNY'}]
+    payer, = result['queries']['payer']['rows']
+    assert (payer['KUNNR'], payer['PARVW'], payer['KUNN2']) == ('0099000001', 'RG', '0099000002')
+    assert result['queries']['credit']['rows'] == connection.tables['KNKK']
+    credit_reads = [call['OPTIONS'] for fn, call in connection.calls
+                    if fn == 'RFC_READ_TABLE' and call['QUERY_TABLE'] == 'KNKK']
+    assert credit_reads == [[{'TEXT': "KUNNR = '0099000001'"}]]
+    assert [call['KUNNR'] for fn, call in connection.calls if fn == 'ZSD_CRM_CREDITLIMIT_EXPORT'] == ['0099000001']
     if merged_credit:
         assert result['queries']['group_members']['rows'] == connection.tables['ZTCREDITLIMIT01']
 
