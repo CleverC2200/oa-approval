@@ -11,6 +11,12 @@ import pytest
 from apps.oa.approvals.operations import Approval
 
 
+REIMBURSEMENT_FLOWS = (
+    'travel_expense', 'business_entertainment', 'business_support_fee',
+    'small_marketing_fee', 'tpm_small_marketing_fee', 'general_expense',
+)
+
+
 @pytest.fixture
 def rule_case(tmp_path, monkeypatch):
     def build(workflow_key):
@@ -80,8 +86,7 @@ def test_collect_freezes_only_current_flow_rules(rule_case):
 
 
 @pytest.mark.parametrize('workflow_key', [
-    'travel_expense', 'business_entertainment', 'business_support_fee',
-    'small_marketing_fee', 'tpm_small_marketing_fee', 'general_expense',
+    *REIMBURSEMENT_FLOWS,
     'packaging_layout_approval', 'overseas_invoice', 'dealer_closure',
 ])
 def test_frozen_rule_links_stay_inside_complete_current_package(rule_case, workflow_key):
@@ -164,11 +169,17 @@ def test_new_cross_flow_link_cannot_expand_or_leave_incomplete_rule_package(rule
         app.store.connection.close()
 
 
-def test_changed_frozen_rule_cannot_be_reviewed_or_submitted(rule_case):
-    app, run_id, guards = rule_case('travel_expense')
+@pytest.mark.parametrize(('workflow_key', 'shared_rule'), [
+    ('travel_expense', None),
+    *((workflow, 'finance-observation-contract.md') for workflow in REIMBURSEMENT_FLOWS),
+])
+def test_changed_frozen_rule_cannot_be_reviewed_or_submitted(rule_case, workflow_key, shared_rule):
+    app, run_id, guards = rule_case(workflow_key)
     try:
         collected = collect_for_review(app, run_id, **guards)
         rule = Path(collected['rule_file'])
+        if shared_rule:
+            rule = rule.parent.parent / shared_rule
         rule.write_text(rule.read_text() + '\nChanged after collection.\n')
         with pytest.raises(ValueError, match='frozen_material_changed'):
             deliver_and_submit(app, collected['task_id'], opinion='Synthetic offline opinion.', confirm_write=True, review_assessment=completed_review(app, collected['task_id']))
