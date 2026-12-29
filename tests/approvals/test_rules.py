@@ -171,6 +171,7 @@ def test_new_cross_flow_link_cannot_expand_or_leave_incomplete_rule_package(rule
 
 @pytest.mark.parametrize(('workflow_key', 'shared_rule'), [
     ('travel_expense', None),
+    ('tpm_small_marketing_fee', None),
     *((workflow, 'finance-observation-contract.md') for workflow in REIMBURSEMENT_FLOWS),
 ])
 def test_changed_frozen_rule_cannot_be_reviewed_or_submitted(rule_case, workflow_key, shared_rule):
