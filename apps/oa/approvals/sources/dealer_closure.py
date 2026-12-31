@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime
 from decimal import Decimal
 import html
@@ -14,6 +14,7 @@ import socket
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from zoneinfo import ZoneInfo
@@ -135,71 +136,102 @@ def _worker(mode, payload, config):
     return data
 
 
-def _read_dms_response(response):
-    if response.status != 200:
-        raise ValueError()
-    result = json.load(response)
-    if not isinstance(result, dict) or result.get('success') is not True:
-        raise ValueError()
-    return result
+_DMS_QUERIES = (
+    'querySignedOneAddNContractByCustomerCode',
+    'queryLatestSignedBillByCustomerCode',
+    'queryLatestRefundApplyByCustomerCode',
+    'queryPaymentAccountReportByCustomerCode',
+)
 
 
-def _bound_dms_request(request, egress):
+@contextmanager
+def _bound_dms_response(request, egress, failed):
     target = urllib.parse.urlsplit(request.full_url)
     if (sys.platform != 'darwin' or not isinstance(egress, dict) or target.scheme != 'http'
             or target.username is not None or target.query or target.fragment or not target.hostname
             or not isinstance(egress.get('interface'), str) or not egress['interface']
             or not isinstance(egress.get('source_network'), str)):
-        raise RuntimeError('dealer_closure_dms_egress_invalid')
+        raise failed('egress_invalid', egress=True)
     host = str(ipaddress.IPv4Address(target.hostname))
     network = ipaddress.IPv4Network(egress['source_network'])
     if not network.prefixlen:
-        raise RuntimeError('dealer_closure_dms_egress_invalid')
+        raise failed('egress_invalid', egress=True)
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.settimeout(30)
         try:
             index = socket.if_nametoindex(egress['interface'])
             sock.setsockopt(socket.IPPROTO_IP, getattr(socket, 'IP_BOUND_IF', 25), index)
         except OSError:
-            raise RuntimeError('dealer_closure_dms_interface_unavailable') from None
+            raise failed('interface_unavailable', egress=True) from None
         sock.connect((host, target.port or 80))
         if ipaddress.IPv4Address(sock.getsockname()[0]) not in network:
-            raise RuntimeError('dealer_closure_dms_network_mismatch')
+            raise failed('network_mismatch', egress=True)
         with closing(http.client.HTTPConnection(host, target.port, timeout=30)) as connection:
             connection.sock = sock
             connection.request('POST', target.path, request.data, request.headers)
             with connection.getresponse() as response:
-                return _read_dms_response(response)
+                yield response
 
 
-def _dms_request(request, config):
-    if 'dms_egress' in config:
-        return _bound_dms_request(request, config['dms_egress'])
-
+def _default_dms_response(request):
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
             return None
 
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
-    with opener.open(request, timeout=30) as response:
-        return _read_dms_response(response)
+    return opener.open(request, timeout=30)
 
 
 def _dms(customer, tag, config):
+    from apps.oa.approvals.collection.case import CollectionFailure
+
     body = {'interfaceTag': tag, 'reqJson': json.dumps({'customerCode': customer}),
             'reqTime': int(datetime.now().timestamp() * 1000)}
-    request = urllib.request.Request(config['dms_origin'].rstrip('/') + '/api/v1/json/shareApi',
-        data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'}, method='POST')
+    started = time.monotonic()
+    http_status = None
+
+    def failed(reason, *, egress=False):
+        code = 'dealer_closure_dms_' + (reason if egress else 'read_failed')
+        return CollectionFailure(code, diagnostics=[
+            {'stage': 'dms', 'source_path': tag if tag in _DMS_QUERIES else None, 'reason': reason,
+             'http_status': http_status, 'elapsed_ms': round((time.monotonic() - started) * 1000)}])
+
     try:
-        result = _dms_request(request, config)
-        records = result.get('result')
-        if records is not None:
-            records = records if isinstance(records, list) else [records]
-            if any(not isinstance(r, dict) or str(r.get('customerCode')) != customer for r in records):
-                raise ValueError()
-        return {'request': body, 'response': result}
-    except (OSError, ValueError, http.client.HTTPException):
-        raise RuntimeError('dealer_closure_dms_read_failed') from None
+        request = urllib.request.Request(config['dms_origin'].rstrip('/') + '/api/v1/json/shareApi',
+            data=json.dumps(body).encode(), headers={'Content-Type': 'application/json'}, method='POST')
+        stream = (_bound_dms_response(request, config['dms_egress'], failed)
+                  if 'dms_egress' in config else _default_dms_response(request))
+        with stream as response:
+            http_status = response.status
+            if http_status != 200:
+                raise failed('http_status_unexpected')
+            result = json.load(response)
+            if not isinstance(result, dict):
+                raise failed('response_shape_invalid')
+            if result.get('success') is not True:
+                raise failed('response_not_successful')
+    except urllib.error.HTTPError as error:
+        with error:
+            http_status = error.code
+            raise failed('http_status_unexpected') from None
+    except urllib.error.URLError as error:
+        reason = 'request_timeout' if isinstance(error.reason, TimeoutError) else 'transport_failed'
+        raise failed(reason) from None
+    except TimeoutError:
+        raise failed('request_timeout') from None
+    except (OSError, http.client.HTTPException):
+        raise failed('transport_failed') from None
+    except (ValueError, RecursionError):
+        raise failed('request_invalid' if http_status is None else 'response_json_invalid') from None
+
+    records = result.get('result')
+    if records is not None:
+        for record in records if isinstance(records, list) else [records]:
+            if not isinstance(record, dict):
+                raise failed('record_shape_invalid')
+            if str(record.get('customerCode')) != customer:
+                raise failed('customer_identity_mismatch')
+    return {'request': body, 'response': result}
 
 
 def _branch_context(fields, context):
@@ -254,11 +286,9 @@ def read(api, workflow, resources):
     sap = _worker('sap', payload, config)
     if sap.get('customer_code') != customer or sap.get('company_code') != company:
         raise RuntimeError('dealer_closure_sap_identity_invalid')
-    tags = ['querySignedOneAddNContractByCustomerCode']
+    tags = _DMS_QUERIES[:1]
     if branch_context['deferred_fields'] or (fields.get('yetk') == '0' and fields.get('sftk') == '0'):
-        tags += [
-        'queryLatestSignedBillByCustomerCode', 'queryLatestRefundApplyByCustomerCode',
-        'queryPaymentAccountReportByCustomerCode']
+        tags = _DMS_QUERIES
     dms = {tag: _dms(customer, tag, config) for tag in tags}
     refund = dms.get('queryLatestRefundApplyByCustomerCode', {}).get('response', {}).get('result')
     documents = refund if isinstance(refund, list) else [refund] if refund else []

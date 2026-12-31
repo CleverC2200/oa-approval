@@ -14,6 +14,9 @@ from apps.oa.approvals.collection.case import collect_case
 from tests.approvals.invoice_fakes import CONFIG, NUMBER, InvoiceApi, linked_field
 
 
+GENERAL_EXPENSE = {'flow_key': 'general_expense', 'workflow_id': '195021', 'workflow_name': '通用费用报销申请流程'}
+
+
 @pytest.fixture
 def cloud_http(monkeypatch):
     payloads = {'101': {
@@ -126,7 +129,7 @@ def test_each_invoice_preserves_exact_multiple_row_binding_and_partial_fields(cl
     {'flow_key': 'business_support_fee', 'workflow_id': '138025', 'workflow_name': '业务支持费报销流程'},
     {'flow_key': 'small_marketing_fee', 'workflow_id': '138026', 'workflow_name': '小额市场费用报销申请流程'},
     CONFIG,
-    {'flow_key': 'general_expense', 'workflow_id': '195021', 'workflow_name': '通用费用报销申请流程'},
+    GENERAL_EXPENSE,
 ])
 def test_six_finance_collectors_preserve_same_invoice_coverage(config, monkeypatch, cloud_http):
     from apps.oa.approvals.sources import travel as travel_orders
@@ -150,6 +153,25 @@ def test_six_finance_collectors_preserve_same_invoice_coverage(config, monkeypat
     assert 'private-invoice-payload' not in json.dumps(material)
     assert any(fact['name'] == '发票价税合计' and fact['value'] == '43.00'
                for fact in material['authority_facts'])
+
+
+def test_general_expense_links_rent_and_utilities_to_their_own_residence_rows(cloud_http):
+    rows = []
+    charges = [('房屋租赁费',), ('电费',), ('水费',), ('暖气费',), ('房租', '电费')]
+    for index, names in enumerate(charges, start=1):
+        record = str(200 + index)
+        number = record.zfill(20)
+        cloud_http[record] = {'number': number, 'ext': {'products': [{'name': name} for name in names]}}
+        rows.append([{'fieldName': 'subject', 'fieldShowName': '预算科目', 'fieldShowValue': '办公费-驻地费'},
+                     linked_field(record, number)])
+
+    material = collect(InvoiceApi(rows=rows, config=GENERAL_EXPENSE))
+    subjects = {field['path']: field['value'] for field in material['declared_fields'] if field['name'] == '预算科目'}
+    items_by_link = {path: tuple(item['name'] for item in invoice['consumption']['items'])
+                     for invoice in material['invoice_evidence']['invoices'] for path in invoice['source_field_paths']}
+    for index, names in enumerate(charges):
+        assert subjects[f'detail[0].row[{index}].field[0]'] == '办公费-驻地费'
+        assert items_by_link[f'detail[0].row[{index}].field[1]'] == names
 
 
 def test_deleted_and_malformed_cloud_files_do_not_become_readable_evidence(cloud_http):

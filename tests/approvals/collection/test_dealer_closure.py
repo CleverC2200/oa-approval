@@ -1,10 +1,14 @@
 from tests.approvals.review_fixtures import collect_for_review, deliver_and_submit
 from tests.approvals.review_fixtures import completed_review
 from copy import deepcopy
+from http.client import IncompleteRead
+from io import BytesIO
 import json
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
+from unittest.mock import Mock
+from urllib.error import HTTPError, URLError
 
 import pytest
 
@@ -47,7 +51,7 @@ def closure_application(tmp_path, monkeypatch):
 def setup_closure_application(tmp_path, monkeypatch, case):
     real_worker = dealer_closure._worker
     actual = {'currentnodeid': 30, 'currentnodetype': '3', 'nodename': '归档'}
-    ai_empty = case in {'ai_empty', 'ai_empty_bi_empty'}
+    ai_empty = case in {'ai_empty', 'ai_empty_bi_empty', 'ai_empty_dms_http'}
     if ai_empty:
         actual.update(currentnodeid=224785, currentnodetype='1', nodename='AI预审')
     monkeypatch.setattr(dealer_closure.official_sql, '_query_rows',
@@ -67,7 +71,8 @@ def setup_closure_application(tmp_path, monkeypatch, case):
             return real_worker(mode, payload, _config)
         return {'company_code': payload['company_code'], 'customer_code': payload['customer_code']}
     monkeypatch.setattr(dealer_closure, '_worker', worker)
-    monkeypatch.setattr(dealer_closure, '_dms', lambda *_: {'response': {'success': True, 'result': None}})
+    if case != 'ai_empty_dms_http':
+        monkeypatch.setattr(dealer_closure, '_dms', lambda *_: {'response': {'success': True, 'result': None}})
     monkeypatch.setattr(invoices, 'read_invoice_buyers', lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError('expense source called')))
     api = ClosureApi()
     if ai_empty:
@@ -267,6 +272,89 @@ def test_sap_worker_failure_is_recorded_and_other_approval_can_collect(
             {'KUNNR': '0099000001'},
         ]
         assert calls == ['99000001', '99000002', '99000001']
+        assert receipt.read_bytes() == original and api.posts == []
+    finally:
+        app.store.connection.close()
+
+
+@pytest.mark.parametrize('position,outcome,status,reason', [
+    (1, URLError(TimeoutError('synthetic private detail')), None, 'request_timeout'),
+    (2, URLError('synthetic private detail'), None, 'transport_failed'),
+    (3, HTTPError('https://dms.example.test/private', 302, 'synthetic private detail', {}, BytesIO()),
+     302, 'http_status_unexpected'),
+    (4, HTTPError('https://dms.example.test/private', 503, 'synthetic private detail', {}, BytesIO()),
+     503, 'http_status_unexpected'),
+    (2, TimeoutError('synthetic private detail'), 200, 'request_timeout'),
+    (2, IncompleteRead(b'synthetic private detail'), 200, 'transport_failed'),
+    (2, b'synthetic private detail', 200, 'response_json_invalid'),
+    (2, b'[]', 200, 'response_shape_invalid'),
+    (2, b'{"success":false,"message":"synthetic private detail","result":[null]}', 200, 'response_not_successful'),
+    (2, b'{"success":true,"result":[null]}', 200, 'record_shape_invalid'),
+    (2, b'{"success":true,"result":[{"customerCode":"99000001"},{"customerCode":"99000009"},null]}',
+     200, 'customer_identity_mismatch'),
+])
+def test_dms_failure_receipt_distinguishes_source_errors(
+        closure_application, monkeypatch, position, outcome, status, reason):
+    app, api = closure_application('ai_empty_dms_http')
+    api.rows.append({**api.rows[0], 'request_id': '102', 'task_instance_id': '1002'})
+    monkeypatch.setattr(dealer_closure, 'settings', lambda: {'dms_origin': 'https://dms.example.test'})
+    calls, responses = [], []
+    queries = ['querySignedOneAddNContractByCustomerCode', 'queryLatestSignedBillByCustomerCode',
+               'queryLatestRefundApplyByCustomerCode', 'queryPaymentAccountReportByCustomerCode']
+
+    def open_request(request, *, timeout):
+        assert timeout == 30 and request.method == 'POST'
+        assert request.full_url == 'https://dms.example.test/api/v1/json/shareApi'
+        body = json.loads(request.data)
+        assert json.loads(body['reqJson']) == {'customerCode': '99000001'}
+        calls.append(body['interfaceTag'])
+        empty = b'{"success":true,"result":null}' if calls[-1] == queries[0] else b'{"success":true,"result":[]}'
+        result = outcome if len(calls) == position else empty
+        if isinstance(result, URLError):
+            raise result
+        if isinstance(result, Exception):
+            response = BytesIO()
+            response.read = Mock(side_effect=result)
+        else:
+            response = BytesIO(result)
+        response.status = 200
+        responses.append(response)
+        return response
+
+    monkeypatch.setattr(dealer_closure.urllib.request, 'build_opener', lambda *_: SimpleNamespace(open=open_request))
+    started = app.pending(workflows=['dealer_closure'])
+    failed, other = (task['id'] for task in started['tasks'])
+    try:
+        with pytest.raises(RuntimeError, match='^dealer_closure_dms_read_failed$'):
+            app.collect(started['run_id'], expected_task_id=failed)
+        inspection = app.inspect(failed)
+        task = inspection['task']
+        assert task['status'] == 'failed' and task['failure_count'] == 1 and not task['material_file']
+        assert task['error'] == 'CollectionFailure:dealer_closure_dms_read_failed'
+        assert inspection['reviews'] == [] and inspection['submissions'] == [] and api.posts == []
+        failure = inspection['collection_failure']
+        receipt = Path(failure['diagnostics_file'])
+        original = receipt.read_bytes()
+        diagnostic, = json.loads(original)['diagnostics']
+        assert diagnostic == failure['diagnostics'][0]
+        assert type(diagnostic['elapsed_ms']) is int and diagnostic['elapsed_ms'] >= 0
+        assert diagnostic == {
+            'stage': 'dms', 'source_path': queries[position - 1], 'reason': reason,
+            'elapsed_ms': diagnostic['elapsed_ms'], **({'http_status': status} if status else {}),
+        }
+        for value in (b'synthetic private detail', b'dms.example.test', b'99000001', b'99000009'):
+            assert value not in original
+        assert calls == queries[:position]
+        if isinstance(outcome, HTTPError):
+            assert outcome.closed
+        assert all(response.closed for response in responses)
+
+        collected = app.collect(started['run_id'], expected_task_id=other)
+        assert collected['status'] == 'prepared' and collected['request_id'] == '102'
+        material = json.loads(Path(collected['material_file']).read_text())
+        evidence = material['dealer_closure_evidence']['dms']
+        assert calls == queries[:position] + queries
+        assert [evidence[tag]['response']['result'] for tag in queries] == [None, [], [], []]
         assert receipt.read_bytes() == original and api.posts == []
     finally:
         app.store.connection.close()

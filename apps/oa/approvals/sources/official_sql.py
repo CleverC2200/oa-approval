@@ -14,6 +14,13 @@ from apps.oa.approvals.sources import sql_templates
 
 _ORACLE_CLIENT_INITIALIZED = False
 DEFAULT_DB_PORT = "1521"
+TRAVEL_QUERIES = ("travel_job_level", "travel_responsible_regions")
+_TRAVEL_SQL_ERROR_TYPES = {
+    "TimeoutError", "ConnectionError", "ConnectionResetError", "ConnectionRefusedError",
+    "OSError", "ImportError", "ModuleNotFoundError", "ValueError", "TypeError", "RuntimeError",
+    "DatabaseError", "InterfaceError", "OperationalError", "ProgrammingError", "DataError",
+    "IntegrityError", "InternalError", "NotSupportedError",
+}
 JOB_CATEGORY_NAMES = {
     0: "销售人员分类",
     1: "营销职能人员分类",
@@ -143,31 +150,54 @@ def _query_rows(
     require_connection: bool = False,
 ) -> List[Dict[str, Any]]:
     conn = None
+    phase = "render"
     try:
         query = sql_templates.render_query(name, params)
+        phase = "connect"
         conn = _connect()
         if conn is None:
             if require_connection:
                 raise RuntimeError("official_sql_unavailable")
             return []
+        phase = "configure"
         conn.call_timeout = max(1, int(query.timeout_sec)) * 1000
+        phase = "cursor"
         with conn.cursor() as cursor:
+            phase = "execute"
             if name == 'dealer_finance_history':
                 cursor.execute(query.sql, query.params, fetch_lobs=False)
             else:
                 cursor.execute(query.sql, query.params)
+            phase = "description"
             columns = [str(item[0]).lower() for item in cursor.description or []]
+            phase = "fetch"
             rows = cursor.fetchmany(query.max_rows)
-            return [dict(zip(columns, row)) for row in rows]
+            phase = "decode"
+            result = [dict(zip(columns, row)) for row in rows]
+            phase = "cursor_close"
+        return result
     except Exception as error:
-        if str(error) in {"official_sql_read_failed", "official_sql_unavailable"}:
-            raise
-        raise RuntimeError("official_sql_read_failed") from error
+        if name not in TRAVEL_QUERIES:
+            if str(error) in {"official_sql_read_failed", "official_sql_unavailable"}:
+                raise
+            raise RuntimeError("official_sql_read_failed") from error
+        error_type = type(error).__name__
+        code = "official_sql_read_failed"
+        if len(error.args) == 1 and type(error.args[0]) is str and error.args[0] == "official_sql_unavailable":
+            code = "official_sql_unavailable"
     finally:
         try:
             conn.close()
         except Exception:
             pass
+    failure = RuntimeError(code)
+    failure.diagnostics = [{
+        "stage": f"official_sql_{phase}",
+        "query_name": name,
+        "reason": code,
+        "exception_type": error_type if error_type in _TRAVEL_SQL_ERROR_TYPES else "Exception",
+    }]
+    raise failure
 
 
 class _EmptyAttachmentAddress(HTMLParser):

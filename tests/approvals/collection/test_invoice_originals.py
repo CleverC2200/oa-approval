@@ -16,6 +16,7 @@ import json
 from types import SimpleNamespace
 
 from urllib.parse import parse_qs, urlsplit
+from uuid import UUID
 
 import fitz
 
@@ -1442,7 +1443,15 @@ def test_failed_mixed_original_batch_never_publishes_cache(
     (b'bad preamble %PDF-1.7 private-body-value', 'pdf_marker'),
     (b'private-body-value', 'unknown'),
 ])
-def test_failed_cloud_original_records_only_safe_body_shape(request, tmp_path, transport, body, shape):
+@pytest.mark.parametrize('run_uuid', [
+    pytest.param(UUID('90018001-aaaa-4aaa-aaaa-aaaaaaaaaaaa'), id='collision'),
+    pytest.param(UUID('bbbbbbbb-bbbb-4bbb-bbbb-bbbbbbbbbbbb'), id='no-collision'),
+])
+def test_failed_cloud_original_records_only_safe_body_shape(
+        request, tmp_path, monkeypatch, transport, body, shape, run_uuid):
+    monkeypatch.setattr('apps.oa.approvals.store.uuid4', lambda: run_uuid)
+    material_uuid = UUID('cccccccc-cccc-4ccc-8ccc-cccccccccccc')
+    monkeypatch.setattr('apps.oa.approvals.operations.uuid4', lambda: material_uuid)
     state = request.getfixturevalue(transport)
     state.still_denied = True
     state.cloud_pdf = body
@@ -1463,8 +1472,13 @@ def test_failed_cloud_original_records_only_safe_body_shape(request, tmp_path, t
         assert inspection['task']['status'] == 'failed' and not inspection['task']['material_file']
         assert not inspection['submissions']
         report = root / 'collection-errors' / pending['run_id'] / f'{task_id}.json'
-        receipt = report.read_text()
-        diagnostic, = json.loads(receipt)['diagnostics']
+        receipt = json.loads(report.read_text())
+        assert receipt.pop('run_id') == pending['run_id'] == run_uuid.hex
+        assert receipt.pop('material_directory') == str(root / 'materials' / str(task_id) / material_uuid.hex)
+        payload = json.dumps(receipt)
+        for private_value in ('private-body-value', 'private-header-value', 'synthetic-token', '9001', '8001'):
+            assert private_value not in payload
+        diagnostic, = receipt['diagnostics']
         assert diagnostic == inspection['collection_failure']['diagnostics'][0]
         assert diagnostic.pop('elapsed_ms') >= 0
         assert diagnostic == {
@@ -1473,8 +1487,6 @@ def test_failed_cloud_original_records_only_safe_body_shape(request, tmp_path, t
             'http_status': 200, 'invoice_body_shape': shape,
         }
         assert sum(route == '/invoiceApi/file/download' for route, _, _ in state.requests) == 1
-        for private_value in ('private-body-value', 'private-header-value', 'synthetic-token', '9001', '8001'):
-            assert private_value not in receipt
     finally:
         app.store.connection.close()
 

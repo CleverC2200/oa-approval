@@ -125,6 +125,33 @@ def test_general_collection_reads_linked_invoice_parties(recorded_invoice_http):
     assert material["declared_fields"][0]["value"] == INVOICE_NO
 
 
+@pytest.mark.parametrize(("invoice_type", "buyer"), [
+    ("出租汽车发票", ""),
+    ("通用定额发票", ""),
+    ("道路客运车票", ""),
+    ("电子发票（普通发票）", ""),
+    ("电子发票（普通发票）", "示例食品有限公司"),
+    ("出租汽车发票", "其他示例有限公司"),
+])
+def test_general_collection_preserves_linked_ticket_type_and_buyer(recorded_invoice_http, invoice_type, buyer):
+    recorded_invoice_http["pro"] = {"cname": invoice_type}
+    recorded_invoice_http["buyer"] = {"company": buyer}
+    workflow = workflow_with_invoices([[linked_invoice()]])
+
+    material = collect_case(
+        "synthetic-request", oa_api=RecordedInvoiceApi(workflow),
+        configs=[CONFIG], allow_browser_download=False, source_policy=POLICY,
+    )
+
+    invoice, = material["invoice_evidence"]["invoices"]
+    assert invoice["source_field_paths"] == ["detail[0].row[0].field[0]"]
+    assert invoice["fields"]["invoice_type"] == {"value": invoice_type, "read_status": "present"}
+    assert invoice["fields"]["buyer"] == {
+        "value": buyer,
+        "read_status": "present" if buyer else "not_provided",
+    }
+
+
 @pytest.mark.parametrize("rows", [
     [[linked_invoice()], [linked_invoice(invoice_no="00000000000000000202")]],
     [[linked_invoice(data_id="101,202", invoice_no=INVOICE_NO)]],

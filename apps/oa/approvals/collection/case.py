@@ -67,6 +67,8 @@ class CollectionFailure(RuntimeError):
                 if key in {"stage", "reason", "browser", "exception_type", "result_type", "cause_type"}:
                     if isinstance(value, str) and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", value):
                         kept[key] = value
+                elif key == "query_name" and value in official_sql.TRAVEL_QUERIES:
+                    kept[key] = value
                 elif key == "source" and value in ("invoice_cloud", "invoice_original"):
                     kept[key] = value
                 elif key == "read_status" and value in ("read", "failed"):
