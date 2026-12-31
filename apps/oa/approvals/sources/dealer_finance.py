@@ -105,6 +105,20 @@ def incomplete_reads(evidence):
     return diagnostics
 
 
+def _company_balances(company, customer, connection, *, adjustment):
+    rows = dealer_closure._worker('doris', {
+        'company_code': company, 'customer_code': customer,
+    }, connection)['rows']
+    if adjustment:
+        if not isinstance(rows, list):
+            raise ValueError('adjustment_balance_rows_invalid')
+        for row in rows:
+            if (not isinstance(row, dict) or str(row.get('company_code') or '').strip() != company
+                    or _customer(row.get('cust_code')) != customer):
+                raise ValueError('adjustment_balance_identity_invalid')
+    return rows
+
+
 def _refund_balances_by_company(customer, connection):
     rows = dealer_closure._worker('refund_balances', {'customer_code': customer}, connection)['rows']
     companies = {}
@@ -179,9 +193,8 @@ def collect(api, workflow, resources, *, origins):
             scope = configured_scope or scope
         evidence[customer]['company'] = scope
         if scope:
-            evidence[customer]['bi'] = _read('cust_balance', lambda: dealer_closure._worker('doris', {
-                'company_code': scope, 'customer_code': customer,
-            }, connection)['rows'])
+            evidence[customer]['bi'] = _read('cust_balance', lambda: _company_balances(
+                scope, customer, connection, adjustment=not refund))
         elif refund:
             evidence[customer]['bi_by_company'] = _read(
                 'cust_balance', lambda: _refund_balances_by_company(customer, connection))
