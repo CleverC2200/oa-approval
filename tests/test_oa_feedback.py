@@ -129,3 +129,63 @@ def test_partial_delivery_needs_later_human_reply_to_continue_open_issue(db, mon
     with pytest.raises(ValueError, match='already_claimed'):
         feedback.claim(db, 111, ticket, 'other', 'codex/parallel', **options)
     assert db.execute('SELECT accepted FROM deliveries').fetchone()[0] is None
+
+
+@pytest.mark.parametrize('text', ['例' * 81, '一\n二', '@同事', 'HTTPS://example.org', '#123', '已上线'])
+def test_new_reply_preview_and_send_reject_the_same_invalid_text(db, monkeypatch, text):
+    monkeypatch.setattr(feedback, 'thread', lambda *_: ('topic', []))
+    delegate = Mock()
+    monkeypatch.setattr(feedback, 'delegate', delegate)
+    for send in (False, True):
+        reason = 'production_proof_required' if text == '已上线' else 'business_text_required'
+        with pytest.raises(ValueError, match=reason):
+            feedback.deliver(db, {}, 'om_first', 1, 0, text, send=send)
+    delegate.assert_not_called()
+    assert feedback.audit(db, {}, {})['deliveries'] == []
+
+
+def test_limit_preview_keeps_the_ledger_empty_and_old_replies_remain_verifiable(db, monkeypatch):
+    replies = []
+    monkeypatch.setattr(feedback, 'thread', lambda *_: ('topic', replies))
+    assert feedback.deliver(db, {}, 'om_first', 1, 0, '例' * 80)['status'] == 'preview'
+    assert not feedback.audit(db, {}, {})['deliveries']
+    db.execute("INSERT INTO deliveries(source,issue,pr,result) VALUES('om_first',1,0,'旧记录已上线')")
+    db.commit()
+    assert feedback.audit(db, {}, {})['alerts'] == [['verify_only_no_resend', 1, 'om_first']]
+    replies.append(dict(message_id='verified', content='旧记录已上线'))
+    assert feedback.audit(db, {}, {})['deliveries'][0]['reply'] == 'verified'
+
+
+def test_topic_claim_and_receipts_distinguish_direct_and_inherited_sources(db, tmp_path):
+    base = dict(state='open', labels=[], updated_at='2026-01-01T00:00:00Z')
+    prefix = 'oa-feedback-intake:v1 oa-feedback-source:lark:oc_demo:'
+    parent = ' oa-feedback-source:github:CleverC2200/oa-approval/issues/10:part:v1'
+    items = [dict(base, number=10, body=prefix + 'om_a oa-feedback-source:lark:oc_demo:om_b'),
+             dict(base, number=11, body=prefix + 'om_a' + parent),
+             dict(base, number=12, body=prefix + 'om_b' + parent),
+             dict(base, number=13, body=prefix + 'om_a')]
+    issues = feedback.index_feedback(items, [], [], 'oc_demo')
+    issues[10]['open_prs'] = [31]
+    with pytest.raises(ValueError, match='same_source_pull_request:10'):
+        feedback.claim(db, 11, issues[11], 's', 'codex/a', issues=issues)
+    issues[10]['open_prs'] = []
+    feedback.claim(db, 11, issues[11], 's', 'codex/a', issues=issues)
+    with closing(feedback.ledger(tmp_path)) as other:
+        with pytest.raises(ValueError, match='same_source_in_progress:11'):
+            feedback.claim(other, 10, issues[10], 'other', 'codex/b')
+        feedback.claim(other, 10, issues[10], 's', 'codex/a')
+    db.execute('DELETE FROM claims WHERE issue=10')
+    db.commit()
+    feedback.claim(db, 12, issues[12], 'other', 'codex/b')
+    db.execute("INSERT INTO deliveries(source,issue,pr,version,result,reply) VALUES('om_a',11,23,'v','结果','proof')")
+    db.commit()
+    issues[10]['merged_prs'] = [21, 22]
+    issues[11]['merged_prs'] = [23]
+    issues[13]['merged_prs'] = [24]
+    report = feedback.audit(db, {}, issues)
+    assert set(report['topics']['om_b']['issues']) == {10, 12}
+    assert len(report['topics']['om_a']['compare']) == 2
+    assert report['alerts'].count(['compare_existing_receipt', 'om_a']) == 1
+    assert ['check_release_and_reply', 13, 24, 'om_a'] in report['alerts']
+    assert ['check_release_and_reply', 10, 21, 'om_b'] in report['alerts']
+    assert len(report['deliveries']) == 1 and report['deliveries'][0]['accepted'] is None

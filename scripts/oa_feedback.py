@@ -54,6 +54,7 @@ def index_feedback(items, comments, pulls, group):
             parents[number] = int(parent)
     for child, parent in parents.items():
         issues[child]['parent'] = parent
+        issues[child]['direct_sources'] = issues[child]['sources'].copy()
         issues[child]['internal'] = not issues[child]['sources']
         issues[child]['sources'] = sorted(set(issues[child]['sources'] + issues[parent]['sources']))
     for pr in pulls:
@@ -62,7 +63,17 @@ def index_feedback(items, comments, pulls, group):
         text = ' '.join((pr['title'], pr['body'] or '', pr['head']['ref']))
         for number in {int(n) for n in re.findall(r'(?:#|issues/|issue-|oa-)(\d+)\b', text)} & issues.keys():
             issues[number]['merged_prs' if pr['merged_at'] else 'open_prs'].append(pr['number'])
+    by_source = {}
+    for number, ticket in issues.items():
+        for source in task_sources(ticket):
+            by_source.setdefault(source, set()).add(number)
+    for number, ticket in issues.items():
+        ticket['related'] = sorted({other for source in task_sources(ticket) for other in by_source[source]} - {number})
     return issues
+
+
+def task_sources(ticket):
+    return ticket.get('direct_sources') or ticket['sources']
 
 
 def ledger(directory):
@@ -98,17 +109,24 @@ def require_later_reply(db, route, source, issue, prs, message_id):
         raise ValueError('later_human_reply_required')
 
 
-def claim(db, number, ticket, session, branch, *, route=None, followup=None):
+def claim(db, number, ticket, session, branch, *, issues=None, route=None, followup=None):
     if ticket['state'] != 'open' or ticket['open_prs'] or (ticket['merged_prs'] and not followup):
         raise ValueError('existing_or_closed_work')
+    for other in ticket.get('related', ()):
+        if issues and issues[other]['open_prs']:
+            raise ValueError(f'same_source_pull_request:{other}')
     if not session.strip() or not branch.startswith('codex/'):
         raise ValueError('isolated_session_required')
     if followup:
         source, message = followup
-        if source not in ticket['sources']:
+        if source not in task_sources(ticket):
             raise ValueError('prior_delivery_unverified')
         require_later_reply(db, route, source, number, ticket['merged_prs'], message)
     with db:
+        db.execute('BEGIN IMMEDIATE')
+        for active in db.execute('SELECT issue,session,branch FROM claims'):
+            if active['issue'] in ticket.get('related', ()) and (active['session'], active['branch']) != (session, branch):
+                raise ValueError(f"same_source_in_progress:{active['issue']}")
         db.execute('INSERT OR IGNORE INTO claims(issue,session,branch) VALUES(?,?,?)', (number, session, branch))
         row = db.execute('SELECT * FROM claims WHERE issue=?', (number,)).fetchone()
         if (row['session'], row['branch']) != (session, branch):
@@ -183,7 +201,7 @@ def delegate(route, source, topic, result, version, key):
 
 
 def deliver(db, route, source, issue, pr, result, *, send=False, receipt=None):
-    if not result or not re.fullmatch(r'om_\w+', source):
+    if not result or not result.strip() or not re.fullmatch(r'om_\w+', source):
         raise ValueError('invalid_delivery')
     key = (source, issue, pr)
     where = 'WHERE source=? AND issue=? AND pr=?'
@@ -194,12 +212,15 @@ def deliver(db, route, source, issue, pr, result, *, send=False, receipt=None):
     matches = [m['message_id'] for m in replies if m['content'].strip() == result]
     if len(matches) > 1 or (receipt and matches != [receipt]) or (row and row['reply'] and matches != [row['reply']]):
         raise ValueError('receipt_mismatch')
-    if not matches and (row or not send):
-        return {'status': 'awaiting_receipt' if row else 'preview', 'topic': topic}
-    if not pr and send and re.search('上线|生效|发布|部署', result):
-        raise ValueError('production_proof_required')
-    if not matches and (len(result) > 80 or re.search(r'@|https?://|#\d+|[\r\n]', result)):
-        raise ValueError('business_text_required')
+    if not matches:
+        if row:
+            return {'status': 'awaiting_receipt', 'topic': topic}
+        if not pr and re.search('上线|生效|发布|部署', result):
+            raise ValueError('production_proof_required')
+        if len(result) > 80 or re.search(r'@|https?://|#\d+|[\r\n]', result, re.I):
+            raise ValueError('business_text_required')
+        if not send:
+            return {'status': 'preview', 'topic': topic}
     version = row['version'] if row else release_proof(pr) if pr else None
     with db:
         db.execute('BEGIN IMMEDIATE')
@@ -230,34 +251,56 @@ def audit(db, route, issues):
     receipts = [dict(row) for row in db.execute(
         'SELECT source,issue,pr,version,sent,handoff,reply,accepted FROM deliveries')]
     alerts = []
+    by_source = {}
+    for record in receipts:
+        by_source.setdefault(record['source'], []).append(record)
+    topics = {}
     now = datetime.now(timezone.utc)
     for number, ticket in issues.items():
         if len(ticket['open_prs']) > 1 or (ticket['open_prs'] and ticket['merged_prs']):
             alerts.append(['check_duplicate', number])
         if ticket['state'] == 'open' and (now - datetime.fromisoformat(ticket['updated'])).days >= 1:
             alerts.append(['pending_over_24h', number])
-        if ticket.get('internal'):
-            continue
-        for source in ticket['sources']:
+        for source in task_sources(ticket):
+            topic = topics.setdefault(source, dict(issues={}, receipts=by_source.get(source, []), compare=[]))
+            topic['issues'][number] = {k: ticket[k] for k in ('state', 'open_prs', 'merged_prs', 'parent', 'internal')
+                                       if k in ticket}
+            if ticket.get('internal'):
+                continue
             for pr in ticket['merged_prs']:
-                if not any(r['source'] == source and r['issue'] == number and r['pr'] == pr for r in receipts):
+                if any(r['issue'] == number and r['pr'] == pr for r in topic['receipts']):
+                    continue
+                candidates = [r for r in topic['receipts'] if r['reply'] and r['pr'] and r['version']
+                              and (r['issue'] == number or r['pr'] == pr
+                                   or issues.get(r['issue'], {}).get('parent') == number
+                                   or ticket.get('parent') == r['issue'])]
+                if candidates:
+                    topic['compare'].append(dict(issue=number, pr=pr, replies=sorted({r['reply'] for r in candidates})))
+                else:
                     alerts.append(['check_release_and_reply', number, pr, source])
+    claims = [dict(row) for row in db.execute('SELECT * FROM claims')]
+    sessions = [dict(row) for row in db.execute('SELECT * FROM sessions')]
+    for records, rows in [('claims', claims), ('sessions', sessions)]:
+        for row in rows:
+            for source in task_sources(issues.get(row['issue'], {'sources': []})):
+                topics[source]['issues'][row['issue']].setdefault(records, []).append(row['session'])
+    for source, topic in topics.items():
+        if topic['compare']:
+            alerts.append(['compare_existing_receipt', source])
     for row in receipts:
         if not row['reply']:
             alerts.append(['verify_only_no_resend', row['issue'], row['source']])
-    claims = [dict(row) for row in db.execute('SELECT * FROM claims')]
     for row in claims:
         if db.execute("SELECT datetime(?, '+1 day') <= CURRENT_TIMESTAMP", (row['claimed'],)).fetchone()[0]:
             alerts.append(['check_session', row['issue']])
-    sessions = [dict(row) for row in db.execute('SELECT * FROM sessions')]
     followups = [dict(row) for row in db.execute('SELECT * FROM followups')]
-    return dict(issues=issues, claims=claims, sessions=sessions, deliveries=receipts, followups=followups, alerts=alerts)
+    return dict(topics=topics, issues=issues, claims=claims, sessions=sessions, deliveries=receipts, followups=followups, alerts=alerts)
 
 
 def main():
     parser = argparse.ArgumentParser()
     commands = parser.add_subparsers(dest='action', required=True)
-    commands.add_parser('audit')
+    commands.add_parser('audit').add_argument('--topics', action='store_true')
     follow = commands.add_parser('follow')
     follow.add_argument('--source', required=True)
     follow.add_argument('--need', required=True)
@@ -291,7 +334,11 @@ def main():
                             pages('pulls?state=all&per_page=100'), route['group'])
     with closing(ledger(HOME)) as db:
         if args.action == 'audit':
-            return audit(db, route, issues)
+            result = audit(db, route, issues)
+            if args.topics:
+                return dict(topics=result['topics'], alerts=result['alerts'])
+            del result['topics']
+            return result
         if args.action == 'follow':
             topic, _ = thread(route, args.source)
             with db:
@@ -302,7 +349,7 @@ def main():
                 return {'tracked': topic}
         if args.action == 'claim':
             return claim(db, args.issue, issues[args.issue], args.session, run('git', 'branch', '--show-current'),
-                         route=route, followup=args.followup)
+                         issues=issues, route=route, followup=args.followup)
         if args.action == 'release':
             with db:
                 return {'released': db.execute('DELETE FROM claims WHERE issue=? AND session=?',
@@ -311,7 +358,7 @@ def main():
             raise ValueError('invalid_pr')
         if args.issue or args.pr:
             ticket = issues[args.issue]
-            if args.source not in ticket['sources'] or (args.pr is not None and args.pr not in ticket['merged_prs']):
+            if args.source not in task_sources(ticket) or (args.pr is not None and args.pr not in ticket['merged_prs']):
                 raise ValueError('unlinked_source_or_pr')
         if args.action == 'deliver':
             return deliver(db, route, args.source, args.issue, args.pr or 0, args.text.strip(),
